@@ -6,6 +6,7 @@ actually intercepts network connections by patching the socket module.
 The SocketPatchingNetworkBlocker follows hexagonal architecture principles:
 - Implements the NetworkBlockerPort interface (port)
 - Patches socket.socket to intercept connection attempts
+- Patches the socket module's name resolvers (getaddrinfo and friends)
 - Raises NetworkAccessViolationError on unauthorized connections
 - Restores original socket behavior on deactivation
 
@@ -13,9 +14,24 @@ Example:
     >>> blocker = SocketPatchingNetworkBlocker()
     >>> try:
     ...     blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
-    ...     # Any socket.connect() call will now be intercepted
+    ...     # Any socket.connect()/connect_ex() call will now be intercepted
     ... finally:
     ...     blocker.deactivate()  # Restore original socket behavior
+
+Address families covered by connect()/connect_ex():
+    - AF_INET / AF_INET6 with a (host, port, ...) tuple: checked by host. SMALL blocks all,
+      MEDIUM allows localhost only, LARGE/XLARGE allow all.
+    - AF_UNIX (a str/bytes filesystem path, or a Linux abstract-namespace name): local IPC that
+      never leaves the machine. SMALL blocks it, MEDIUM allows it, LARGE/XLARGE allow it.
+    - Every other family (AF_PACKET, AF_NETLINK, AF_BLUETOOTH, AF_VSOCK, ...) and any address
+      that is not a (host, port) tuple on an IP socket: not provably local, so SMALL and MEDIUM
+      block it and LARGE/XLARGE allow it.
+
+Out of scope (not intercepted):
+    - sendto()/sendmsg() with a destination address, on a connectionless (e.g. SOCK_DGRAM) socket
+      of any family: only connect() and connect_ex() are checked.
+    - socket.socketpair(), and sockets created before activation or by socket.fromfd(), which
+      are not instances of the patched class.
 
 See Also:
     - NetworkBlockerPort: The abstract interface in ports/network.py
@@ -26,6 +42,7 @@ See Also:
 
 from __future__ import annotations
 
+import os
 import socket
 from typing import Any, Callable
 
@@ -43,6 +60,35 @@ from pytest_test_categories.types import TestSize
 # Name resolution entry points on the socket module. None of these construct a socket.socket, so
 # none were reached by patching that class.
 _RESOLVER_NAMES = ('getaddrinfo', 'gethostbyname', 'gethostbyname_ex', 'getnameinfo')
+
+# Families whose connect() address is a (host, port, ...) tuple naming an IP endpoint.
+_IP_FAMILIES = frozenset({socket.AF_INET, socket.AF_INET6})
+
+# Not every platform has unix-domain sockets (older Windows builds lack AF_UNIX).
+_AF_UNIX = getattr(socket, 'AF_UNIX', None)
+
+# Minimum length of an IP address tuple: (host, port).
+_MIN_IP_ADDRESS_LENGTH = 2
+
+
+def _describe_non_ip_address(family: int | None, address: object) -> str:
+    """Render a non-(host, port) connect() target as the host shown in violations.
+
+    Args:
+        family: The socket's address family.
+        address: The address passed to connect()/connect_ex().
+
+    Returns:
+        A readable label, e.g. 'unix:/var/run/docker.sock', 'unix:@abstract-name'.
+
+    """
+    if family == _AF_UNIX and isinstance(address, (str, bytes, bytearray)):
+        path = os.fsdecode(bytes(address)) if isinstance(address, (bytes, bytearray)) else address
+        # A leading NUL marks a Linux abstract-namespace name; '@' is the conventional spelling.
+        return f'unix:@{path[1:]}' if path.startswith('\0') else f'unix:{path}'
+
+    family_name = getattr(family, 'name', str(family))
+    return f'{family_name}:{address!r}'
 
 
 def _resolver_host(resolver_name: str, first_arg: object) -> str:
@@ -82,7 +128,10 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
     """Production adapter that patches socket.socket to block network access.
 
     This adapter intercepts socket connections by replacing socket.socket with
-    a wrapper class that checks permissions before allowing connections.
+    a wrapper class that checks permissions before allowing connections. Every
+    address family is checked, not only (host, port) tuples: see the module
+    docstring for the per-family rules (AF_UNIX is blocked for SMALL tests and
+    allowed for MEDIUM tests).
 
     The patching is reversible - deactivate() restores the original socket class.
 
@@ -218,6 +267,59 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
         # Large and XLarge tests can access any network
         return True
 
+    def _is_non_ip_connection_allowed(self, family: int | None) -> bool:
+        """Check if a connect() to a non-(host, port) address is allowed by test size rules.
+
+        Rules applied:
+        - SMALL: Block all of them
+        - MEDIUM: Allow AF_UNIX only (local IPC, never leaves the machine); block every other
+          family, since none can be shown to stay on localhost
+        - LARGE/XLARGE: Allow all of them
+
+        Args:
+            family: The socket's address family.
+
+        Returns:
+            True if the connection is allowed, False if it should be blocked.
+
+        """
+        if self.current_test_size == TestSize.SMALL:
+            return False
+
+        if self.current_test_size == TestSize.MEDIUM:
+            return _AF_UNIX is not None and family == _AF_UNIX
+
+        return True
+
+    def _check_socket_connect(self, family: int | None, address: object) -> None:
+        """Enforce the size rules on a connect()/connect_ex() target of any address family.
+
+        An AF_INET/AF_INET6 (host, port, ...) tuple is checked by host. Anything else -- an
+        AF_UNIX path, an abstract-namespace name, another family's address, or a malformed IP
+        address -- used to skip the check entirely and connect unconditionally.
+
+        Args:
+            family: The socket's address family, or None for a socket class with no family
+                attribute (a stand-in, not a real socket), which is judged by the address alone.
+            address: The address passed to connect()/connect_ex().
+
+        Raises:
+            NetworkAccessViolationError: If the connection is not allowed and enforcement
+                mode is STRICT.
+
+        """
+        is_ip_family = family is None or family in _IP_FAMILIES
+        if is_ip_family and isinstance(address, tuple) and len(address) >= _MIN_IP_ADDRESS_LENGTH:
+            host, port = address[0], address[1]
+            allowed = self._do_check_connection_allowed(host, port)
+        else:
+            # Port 0: a non-IP address has no port, as with the resolver checks.
+            host, port = _describe_non_ip_address(family, address), 0
+            allowed = self._is_non_ip_connection_allowed(family)
+
+        if not allowed:
+            self._do_on_violation(host, port, self.current_test_nodeid)
+
     def _do_on_violation(self, host: str, port: int, test_nodeid: str) -> None:
         """Handle a network access violation based on enforcement mode.
 
@@ -287,22 +389,17 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
                 """Check permissions then delegate to actual connect.
 
                 Args:
-                    address: The target address (host, port) tuple.
+                    address: The target address: a (host, port, ...) tuple for
+                        AF_INET/AF_INET6, a path or abstract name for AF_UNIX, or
+                        another family's address.
 
                 Raises:
                     NetworkAccessViolationError: If connection is not allowed
                         and enforcement mode is STRICT.
 
                 """
-                # Extract host and port from address tuple (2 = min tuple length)
-                if isinstance(address, tuple) and len(address) >= 2:  # noqa: PLR2004
-                    host, port = address[0], address[1]
-
-                    # Check if connection is allowed (accessing parent via closure)
-                    if not blocker._do_check_connection_allowed(host, port):  # noqa: SLF001
-                        blocker._do_on_violation(  # noqa: SLF001
-                            host, port, blocker.current_test_nodeid
-                        )
+                # Check if connection is allowed (accessing parent via closure)
+                blocker._check_socket_connect(getattr(self, 'family', None), address)  # noqa: SLF001
 
                 # If we get here, either:
                 # 1. Connection is allowed
@@ -314,7 +411,9 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
                 """Check permissions then delegate to actual connect_ex.
 
                 Args:
-                    address: The target address (host, port) tuple.
+                    address: The target address: a (host, port, ...) tuple for
+                        AF_INET/AF_INET6, a path or abstract name for AF_UNIX, or
+                        another family's address.
 
                 Returns:
                     0 on success, or an error code.
@@ -324,15 +423,8 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
                         and enforcement mode is STRICT.
 
                 """
-                # Extract host and port from address tuple (2 = min tuple length)
-                if isinstance(address, tuple) and len(address) >= 2:  # noqa: PLR2004
-                    host, port = address[0], address[1]
-
-                    # Check if connection is allowed (accessing parent via closure)
-                    if not blocker._do_check_connection_allowed(host, port):  # noqa: SLF001
-                        blocker._do_on_violation(  # noqa: SLF001
-                            host, port, blocker.current_test_nodeid
-                        )
+                # Check if connection is allowed (accessing parent via closure)
+                blocker._check_socket_connect(getattr(self, 'family', None), address)  # noqa: SLF001
 
                 # If we get here, proceed with the actual connection
                 return super().connect_ex(address)  # type: ignore[no-any-return]

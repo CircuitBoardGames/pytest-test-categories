@@ -11,6 +11,8 @@ Uses pytester fixture for full pytest integration testing.
 
 from __future__ import annotations
 
+import socket
+
 import pytest
 
 pytestmark = pytest.mark.medium
@@ -136,6 +138,38 @@ class DescribeSmallTestNetworkRestriction:
                 try:
                     with pytest.raises(NetworkAccessViolationError):
                         sock.connect(('example.com', 443))
+                finally:
+                    sock.close()
+            """
+        )
+
+        result = pytester.runpytest(
+            '-v',
+            '--test-categories-enforcement=strict',
+        )
+
+        result.assert_outcomes(passed=1)
+
+    # Fires only on platforms without unix-domain sockets (Windows), where this code path does not exist.
+    @pytest.mark.skipif(not hasattr(socket, 'AF_UNIX'), reason='SKIPPED: this platform has no AF_UNIX')
+    def it_blocks_small_tests_from_unix_sockets(self, pytester: pytest.Pytester) -> None:
+        """Small tests cannot reach a unix-domain socket, whose address is a path, not (host, port)."""
+        pytester.makepyfile(
+            test_small_unix="""
+            import pytest
+            import socket
+
+            from pytest_test_categories.exceptions import NetworkAccessViolationError
+
+            @pytest.mark.small
+            def test_small_blocked_from_unix_socket():
+                '''Small tests cannot connect to a unix socket such as the Docker daemon's.'''
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    with pytest.raises(NetworkAccessViolationError):
+                        sock.connect('/var/run/docker.sock')
+                    with pytest.raises(NetworkAccessViolationError):
+                        sock.connect_ex(b'/var/run/docker.sock')
                 finally:
                     sock.close()
             """

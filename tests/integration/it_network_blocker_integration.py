@@ -9,7 +9,12 @@ but do not require external network access.
 
 from __future__ import annotations
 
+import shutil
 import socket
+import sys
+import tempfile
+import uuid
+from pathlib import Path
 
 import pytest
 
@@ -240,6 +245,181 @@ class DescribeSocketPatchingNetworkBlockerEdgeCases:
         finally:
             blocker.reset()
             sock.close()
+
+
+def _abstract_unix_name() -> bytes:
+    """Return a unique Linux abstract-namespace name, which touches no filesystem path."""
+    return b'\0pytest-test-categories-' + uuid.uuid4().hex.encode()
+
+
+# Windows has no AF_UNIX, and abstract-namespace names and AF_NETLINK are Linux kernel features, so
+# these skips fire only on platforms where the code path under test does not exist.
+requires_af_unix = pytest.mark.skipif(
+    not hasattr(socket, 'AF_UNIX'), reason='SKIPPED: this platform has no AF_UNIX (unix-domain sockets)'
+)
+requires_linux = pytest.mark.skipif(
+    not sys.platform.startswith('linux'),
+    reason='SKIPPED: abstract-namespace unix sockets and AF_NETLINK exist only on Linux',
+)
+
+
+@pytest.mark.medium
+@requires_af_unix
+class DescribeSocketPatchingNetworkBlockerUnixSockets:
+    """Integration tests for non-(host, port) addresses, which used to skip the check entirely.
+
+    Each socket is created after activate(): one created earlier is an instance of the socket class
+    that was installed before, so the blocker under test would never see its connect().
+    """
+
+    def it_blocks_unix_socket_connect_for_small_test(self, tmp_path: Path) -> None:
+        """Verify connect() to a unix socket path is blocked for small tests."""
+        path = str(tmp_path / 'absent.sock')
+        blocker = SocketPatchingNetworkBlocker()
+        sock = None
+
+        try:
+            blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                sock.connect(path)
+
+            assert exc_info.value.host == f'unix:{path}'
+            assert exc_info.value.port == 0
+            assert exc_info.value.test_size == TestSize.SMALL
+
+        finally:
+            blocker.reset()
+            if sock is not None:
+                sock.close()
+
+    def it_blocks_unix_socket_connect_ex_with_bytes_path_for_small_test(self, tmp_path: Path) -> None:
+        """Verify connect_ex() to a bytes unix socket path is blocked for small tests."""
+        path = str(tmp_path / 'absent.sock')
+        blocker = SocketPatchingNetworkBlocker()
+        sock = None
+
+        try:
+            blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                sock.connect_ex(path.encode())
+
+            assert exc_info.value.host == f'unix:{path}'
+            assert exc_info.value.test_size == TestSize.SMALL
+
+        finally:
+            blocker.reset()
+            if sock is not None:
+                sock.close()
+
+    @requires_linux
+    def it_blocks_listening_abstract_unix_socket_for_small_test(self) -> None:
+        """Verify a live abstract-namespace unix socket cannot be reached by a small test."""
+        name = _abstract_unix_name()
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(name)
+        server.listen(1)
+        blocker = SocketPatchingNetworkBlocker()
+        sock = None
+
+        try:
+            blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                sock.connect(name)
+
+            assert exc_info.value.host == f'unix:@{name[1:].decode()}'
+            assert exc_info.value.test_size == TestSize.SMALL
+
+        finally:
+            blocker.reset()
+            if sock is not None:
+                sock.close()
+            server.close()
+
+    def it_reports_unix_socket_violation_in_warn_mode(self, tmp_path: Path) -> None:
+        """Verify WARN mode records the unix socket violation and lets connect() proceed."""
+        path = str(tmp_path / 'absent.sock')
+        recorded: list[tuple[str, str, str, bool]] = []
+        blocker = SocketPatchingNetworkBlocker()
+        blocker.violation_callback = lambda kind, nodeid, details, *, failed: recorded.append(
+            (kind, nodeid, details, failed)
+        )
+        sock = None
+
+        try:
+            blocker.activate(TestSize.SMALL, EnforcementMode.WARN)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            blocker.current_test_nodeid = 'test_mod.py::test_fn'
+
+            # The connection proceeds to the OS, which reports the missing (or over-long) path.
+            with pytest.raises(OSError):  # noqa: PT011
+                sock.connect(path)
+
+            assert recorded == [
+                ('network', 'test_mod.py::test_fn', f'Attempted network connection to unix:{path}:0', False)
+            ]
+
+        finally:
+            blocker.reset()
+            if sock is not None:
+                sock.close()
+
+    @pytest.mark.parametrize('test_size', [TestSize.MEDIUM, TestSize.LARGE, TestSize.XLARGE])
+    def it_allows_unix_socket_connect_for_medium_and_larger_tests__control(self, test_size: TestSize) -> None:
+        """Verify medium and larger tests may reach a local unix socket service.
+
+        PASSES ON BASE: the base blocker skipped every non-tuple address, so it allowed these too.
+        """
+        # mkdtemp, not tmp_path: AF_UNIX paths are capped near 104 bytes, and tmp_path embeds the test name.
+        directory = tempfile.mkdtemp(prefix='ptc')
+        path = str(Path(directory) / 's.sock')
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(path)
+        server.listen(1)
+        blocker = SocketPatchingNetworkBlocker()
+        sock = None
+
+        try:
+            blocker.activate(test_size, EnforcementMode.STRICT)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+
+            assert sock.connect_ex(path) == 0
+
+        finally:
+            blocker.reset()
+            if sock is not None:
+                sock.close()
+            server.close()
+            shutil.rmtree(directory)
+
+    @requires_linux
+    def it_blocks_other_address_families_for_medium_test(self) -> None:
+        """Verify a non-IP, non-unix family (netlink) is blocked and reported by family name.
+
+        The base blocker read the netlink (pid, groups) tuple as (host, port) and reported host 0.
+        """
+        blocker = SocketPatchingNetworkBlocker()
+        sock = None
+
+        try:
+            blocker.activate(TestSize.MEDIUM, EnforcementMode.STRICT)
+            sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                sock.connect((0, 0))
+
+            assert exc_info.value.host == 'AF_NETLINK:(0, 0)'
+            assert exc_info.value.test_size == TestSize.MEDIUM
+
+        finally:
+            blocker.reset()
+            if sock is not None:
+                sock.close()
 
 
 @pytest.mark.large

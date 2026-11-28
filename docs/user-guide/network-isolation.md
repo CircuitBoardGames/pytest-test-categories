@@ -99,13 +99,35 @@ The following network entry points are intercepted:
 - `socket.socket.connect_ex` - Non-blocking connection
 - `socket.create_connection` - High-level connection helper
 
+### Address Families
+
+`connect()` and `connect_ex()` are checked for every address family, not only `(host, port)` tuples:
+
+| Address | Small | Medium | Large/XLarge |
+|---------|-------|--------|--------------|
+| `AF_INET` / `AF_INET6` `(host, port)` | Blocked | Localhost only | Allowed |
+| `AF_UNIX` path (`str`/`bytes`) or abstract-namespace name | Blocked | Allowed (local IPC) | Allowed |
+| Any other family (`AF_PACKET`, `AF_NETLINK`, `AF_BLUETOOTH`, `AF_VSOCK`, ...) | Blocked | Blocked | Allowed |
+
+A unix-domain socket never leaves the machine, so a medium test may use one (a local database or
+Docker daemon socket, for example). A small test may not: `socket.connect('/var/run/docker.sock')`
+is reported as a violation against `unix:/var/run/docker.sock`.
+
+### Not Intercepted
+
+- `socket.socket.sendto` / `sendmsg` with a destination address: a connectionless (for example
+  `SOCK_DGRAM`) socket can send without ever calling `connect()`, and this is not checked for any
+  address family.
+- `socket.socketpair()`, and sockets created before the blocker activates or wrapped with
+  `socket.fromfd()`: these are not instances of the patched socket class.
+
 ### Connection Interception
 
 When a test attempts to connect:
 
 1. The blocker intercepts the `connect()` call
-2. It extracts the target host and port
-3. It checks if the connection is allowed based on test size
+2. It extracts the target host and port (or, for a non-IP address, the socket path or address)
+3. It checks if the connection is allowed based on test size and address family
 4. For violations, it either raises an exception (STRICT) or warns (WARN)
 
 ## Enabling Network Isolation
