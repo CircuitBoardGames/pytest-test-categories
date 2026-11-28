@@ -20,7 +20,10 @@ for medium tests, so we emit warnings rather than errors.
 
 from __future__ import annotations
 
+import functools
+import json
 import sys
+from types import ModuleType
 
 import pytest
 from icontract import ViolationError
@@ -36,6 +39,153 @@ from pytest_test_categories.ports.network import (
     EnforcementMode,
 )
 from pytest_test_categories.types import TestSize
+
+# Module-level stand-ins for code a test might run. They mirror a test module that
+# imported docker/testcontainers at top level during collection (#15). None of the
+# import statements below ever execute; the detector only reads their bytecode.
+fake_docker = ModuleType('docker')
+FakePostgresContainer = type('PostgresContainer', (), {'__module__': 'testcontainers.postgres'})
+fake_container = FakePostgresContainer()
+
+
+def _references_docker_module() -> object:
+    return fake_docker
+
+
+def _references_container_class() -> object:
+    return FakePostgresContainer()
+
+
+def _references_container_instance() -> object:
+    return fake_container
+
+
+def _imports_docker_lazily() -> None:
+    import docker  # type: ignore[import-not-found,import-untyped,unused-ignore]  # noqa: F401
+
+
+def _imports_testcontainers_submodule_lazily() -> None:
+    import testcontainers.postgres  # type: ignore[import-not-found,import-untyped,unused-ignore]  # noqa: F401
+
+
+def _imports_relative_docker() -> None:
+    from .docker import from_env  # type: ignore[import-not-found]  # noqa: F401
+
+
+def _calls_local_helper() -> object:
+    return _references_docker_module()
+
+
+def _uses_docker_in_nested_function() -> object:
+    def get_client() -> object:
+        return fake_docker
+
+    return get_client()
+
+
+class _LocalHarness:
+    def client(self) -> object:
+        return fake_docker
+
+    @staticmethod
+    def static_client() -> object:
+        return fake_docker
+
+    @classmethod
+    def class_client(cls) -> object:
+        return fake_docker
+
+
+def _uses_local_class() -> object:
+    return _LocalHarness()
+
+
+def _uses_no_external_systems() -> object:
+    return json.dumps({'module': ModuleType('plain').__name__, 'size': len('x')})
+
+
+@functools.wraps(_references_docker_module)
+def _wrapper_of_docker_user() -> object:
+    return None
+
+
+def _wrapper_loop() -> None:
+    return None
+
+
+_wrapper_loop.__wrapped__ = _wrapper_loop  # type: ignore[attr-defined]
+
+
+def _wraps_builtin() -> None:
+    return None
+
+
+_wraps_builtin.__wrapped__ = len  # type: ignore[attr-defined]
+
+
+class _DockerStack:
+    def start(self) -> object:
+        return fake_docker
+
+
+docker_stack = _DockerStack()
+
+
+class _OuterNamespace:
+    class InnerTestClass:
+        def helper(self) -> object:
+            return fake_docker
+
+        def it_calls_self_helper(self) -> object:
+            return self.helper()
+
+
+def _uses_module_level_instance() -> object:
+    return docker_stack.start()
+
+
+class _HarnessWithContainerAttribute:
+    container_class = FakePostgresContainer
+
+
+def _uses_class_with_container_attribute() -> object:
+    return _HarnessWithContainerAttribute
+
+
+class _TestClassWithHelpers:
+    container_class = FakePostgresContainer
+
+    def helper(self) -> object:
+        return fake_docker
+
+    @property
+    def client(self) -> object:
+        return fake_docker
+
+    def it_calls_self_helper(self) -> object:
+        return self.helper()
+
+    def it_reads_self_property(self) -> object:
+        return self.client
+
+    def it_reads_self_class_attribute(self) -> object:
+        return self.container_class
+
+    def it_uses_self_inside_a_closure(self) -> object:
+        def call_helper() -> object:
+            return self.helper()
+
+        return call_helper()
+
+    def it_reads_an_attribute_of_another_object(self, other: _TestClassWithHelpers) -> object:
+        return other.helper
+
+    def it_reads_self_after_another_local(self, other: object) -> object:
+        return (other, self.helper())
+
+    @staticmethod
+    def static_reading_argument_attribute(other: _TestClassWithHelpers) -> object:
+        return other.helper
 
 
 @pytest.mark.small
@@ -471,3 +621,119 @@ class DescribeExternalSystemsDetectorModulesInspection:
         assert detected == set()
 
         detector.deactivate()
+
+
+@pytest.mark.small
+class DescribeExternalSystemsDetectorCodeInspection:
+    """Regression tests for #15: detect usage, not only first import.
+
+    Packages imported at collection time are already in sys.modules when the
+    per-test snapshot is taken, so the detector also inspects the code of the
+    test function and its fixtures.
+    """
+
+    @pytest.mark.parametrize(
+        ('test_callable', 'expected'),
+        [
+            pytest.param(_references_docker_module, {'docker'}, id='global-module'),
+            pytest.param(_references_container_class, {'testcontainers'}, id='global-class'),
+            pytest.param(_references_container_instance, {'testcontainers'}, id='global-instance'),
+            pytest.param(_imports_docker_lazily, {'docker'}, id='local-import'),
+            pytest.param(_imports_testcontainers_submodule_lazily, {'testcontainers'}, id='local-submodule-import'),
+            pytest.param(_calls_local_helper, {'docker'}, id='same-module-helper'),
+            pytest.param(_uses_docker_in_nested_function, {'docker'}, id='nested-code'),
+            pytest.param(_uses_local_class, {'docker'}, id='same-module-class'),
+            pytest.param(_LocalHarness().client, {'docker'}, id='bound-method'),
+            pytest.param(_wrapper_of_docker_user, {'docker'}, id='functools-wraps'),
+            pytest.param(_uses_module_level_instance, {'docker'}, id='module-level-instance'),
+            pytest.param(_uses_class_with_container_attribute, {'testcontainers'}, id='class-attribute'),
+            pytest.param(_TestClassWithHelpers().it_calls_self_helper, {'docker'}, id='self-method'),
+            pytest.param(_TestClassWithHelpers().it_reads_self_property, {'docker'}, id='self-property'),
+            pytest.param(
+                _TestClassWithHelpers().it_reads_self_class_attribute, {'testcontainers'}, id='self-attribute'
+            ),
+            pytest.param(_TestClassWithHelpers().it_uses_self_inside_a_closure, {'docker'}, id='self-in-closure'),
+            pytest.param(_TestClassWithHelpers.it_calls_self_helper, {'docker'}, id='unbound-method-owner'),
+            pytest.param(_OuterNamespace.InnerTestClass.it_calls_self_helper, {'docker'}, id='nested-class-owner'),
+            pytest.param(_TestClassWithHelpers().it_reads_self_after_another_local, {'docker'}, id='paired-local-load'),
+        ],
+    )
+    def it_detects_packages_used_by_the_test_code(self, test_callable: object, expected: set[str]) -> None:
+        """Detection does not depend on when the package was first imported."""
+        detector = ExternalSystemsDetector(current_test_callables=(test_callable,))
+        detector.activate(TestSize.MEDIUM, EnforcementMode.WARN)
+
+        detected = detector.check_external_systems_detected()
+
+        detector.deactivate()
+        assert detected == expected
+
+    @pytest.mark.parametrize(
+        'test_callable',
+        [
+            pytest.param(_imports_relative_docker, id='relative-import'),
+            pytest.param(_uses_no_external_systems, id='no-external-systems'),
+            pytest.param(_wrapper_loop, id='wrapper-loop'),
+            pytest.param(_wraps_builtin, id='wraps-builtin'),
+            pytest.param(len, id='non-python-callable'),
+            pytest.param(_TestClassWithHelpers().it_reads_an_attribute_of_another_object, id='other-object-attribute'),
+            pytest.param(_TestClassWithHelpers.static_reading_argument_attribute, id='static-method-has-no-self'),
+        ],
+    )
+    def it_ignores_code_that_does_not_use_external_systems__control(self, test_callable: object) -> None:
+        """Code inspection reports nothing for code that never touches docker/testcontainers.
+
+        PASSES ON BASE: the old detector reports nothing for any callable, so an empty result is unchanged.
+        """
+        detector = ExternalSystemsDetector(current_test_callables=(test_callable,))
+        detector.activate(TestSize.MEDIUM, EnforcementMode.WARN)
+
+        detected = detector.check_external_systems_detected()
+
+        detector.deactivate()
+        assert detected == set()
+
+    def it_detects_packages_used_by_fixture_functions(self) -> None:
+        """A fixture function using a container is reported for the test."""
+        detector = ExternalSystemsDetector(
+            current_test_callables=(_uses_no_external_systems, _references_container_class),
+        )
+        detector.activate(TestSize.MEDIUM, EnforcementMode.WARN)
+
+        detected = detector.check_external_systems_detected()
+
+        detector.deactivate()
+        assert detected == {'testcontainers'}
+
+    def it_detects_usage_on_every_activation(self) -> None:
+        """The second test using docker is detected, not just the first one."""
+        detector = ExternalSystemsDetector()
+        detector.current_test_callables = (_references_docker_module,)
+        detector.activate(TestSize.MEDIUM, EnforcementMode.WARN)
+        first = detector.check_external_systems_detected()
+        detector.deactivate()
+
+        detector.current_test_callables = (_references_docker_module,)
+        detector.activate(TestSize.MEDIUM, EnforcementMode.WARN)
+        second = detector.check_external_systems_detected()
+        detector.deactivate()
+
+        assert first == second == {'docker'}
+
+    def it_clears_callables_on_deactivation(self) -> None:
+        """Deactivation forgets the previous test's callables."""
+        detector = ExternalSystemsDetector(current_test_callables=(_references_docker_module,))
+        detector.activate(TestSize.MEDIUM, EnforcementMode.WARN)
+
+        detector.deactivate()
+
+        assert detector.current_test_callables == ()
+
+    def it_clears_callables_on_reset(self) -> None:
+        """Reset forgets the previous test's callables."""
+        detector = ExternalSystemsDetector(current_test_callables=(_references_docker_module,))
+        detector.activate(TestSize.MEDIUM, EnforcementMode.WARN)
+
+        detector.reset()
+
+        assert detector.current_test_callables == ()

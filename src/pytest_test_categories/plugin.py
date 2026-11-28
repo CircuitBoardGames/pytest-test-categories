@@ -523,6 +523,8 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:  # no
 
         # After test execution, check for external systems imports (medium tests only)
         if external_systems_detector is not None and external_systems_detector.is_active:
+            # Collected after the call so fixtures requested via request.getfixturevalue() are included
+            external_systems_detector.current_test_callables = _external_systems_callables(item)
             detected = external_systems_detector.check_external_systems_detected()
             if detected:
                 external_systems_detector.on_external_systems_detected(detected, item.nodeid)
@@ -1143,6 +1145,39 @@ def _get_external_systems_detector(config: pytest.Config) -> ExternalSystemsDete
         detector = ExternalSystemsDetector()
         setattr(config, detector_attr, detector)
     return cast('ExternalSystemsDetector', getattr(config, detector_attr))
+
+
+def _external_systems_callables(item: pytest.Item) -> tuple[object, ...]:
+    """Return the test function and fixture functions whose code the detector inspects.
+
+    Test modules and conftest files import docker/testcontainers at collection
+    time, and fixtures run before the detector activates, so a sys.modules
+    snapshot never sees those imports. The detector instead inspects the code
+    the test ran: the test function itself and every fixture the test used
+    (static, autouse and conftest fixtures, and fixtures requested through
+    ``request.getfixturevalue()``). Call this after the test body ran.
+
+    Args:
+        item: The test item that ran.
+
+    Returns:
+        The callables to inspect; empty for non-function items.
+
+    """
+    if not isinstance(item, pytest.Function):
+        return ()
+    name2fixturedefs = item._fixtureinfo.name2fixturedefs  # noqa: SLF001
+    functions: list[object] = [item.obj]
+    # The fixtures this test actually used, keyed by name (filled during setup and by getfixturevalue)
+    for name, fixturedef in item._request._fixture_defs.items():  # noqa: SLF001
+        functions.append(fixturedef.func)
+        # An overriding fixture that requests its own name also runs the fixture it overrides
+        chain = list(name2fixturedefs.get(name, ()))
+        index = next((i for i, candidate in enumerate(chain) if candidate is fixturedef), 0)
+        while index > 0 and name in chain[index].argnames:
+            index -= 1
+            functions.append(chain[index].func)
+    return tuple(functions)
 
 
 def _safe_deactivate_external_systems(detector: ExternalSystemsDetector) -> None:

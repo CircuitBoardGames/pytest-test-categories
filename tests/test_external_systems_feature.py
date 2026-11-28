@@ -351,3 +351,311 @@ class DescribeWarningMessage:
         # Warning should mention the marker option for suppression
         output = result.stdout.str()
         assert 'allow_external_systems' in output
+
+
+class DescribeExternalSystemsImportedBeforeTheTestRuns:
+    """Regression tests for #15: imports that happen before the per-test snapshot.
+
+    Test modules and conftest files are imported during collection, so their
+    top-level imports of docker/testcontainers are already in sys.modules when
+    each test starts. Detection must look at what the test uses, not only at
+    which modules were imported for the first time while it ran.
+    """
+
+    def it_warns_when_test_module_imports_docker_at_top_level(
+        self,
+        pytester: pytest.Pytester,
+    ) -> None:
+        """A top-level 'import docker' executed at collection is still detected."""
+        pytester.makepyfile(docker='def from_env():\n    return object()\n')
+        pytester.makepyfile(
+            test_top_level_docker="""
+            import pytest
+            import docker
+
+            @pytest.mark.medium
+            def test_uses_docker():
+                assert docker.from_env() is not None
+            """
+        )
+
+        result = pytester.runpytest('-v', '--test-categories-enforcement=warn', '-W', 'default')
+
+        result.assert_outcomes(passed=1, warnings=1)
+        output = result.stdout.str()
+        assert 'ExternalSystemsWarning' in output
+        assert 'uses external system packages: docker' in output
+
+    def it_warns_when_a_conftest_fixture_uses_testcontainers(
+        self,
+        pytester: pytest.Pytester,
+    ) -> None:
+        """A container fixture defined in conftest.py is detected for the tests requesting it."""
+        package = pytester.mkpydir('testcontainers')
+        (package / 'postgres.py').write_text('class PostgresContainer:\n    pass\n')
+        pytester.makeconftest("""
+            import pytest
+            from testcontainers.postgres import PostgresContainer
+
+            @pytest.fixture
+            def postgres():
+                return PostgresContainer()
+
+            @pytest.fixture
+            def settings():
+                return {'debug': True}
+        """)
+        pytester.makepyfile(
+            test_conftest_container="""
+            import pytest
+
+            @pytest.mark.medium
+            def test_with_container(postgres):
+                assert postgres is not None
+
+            @pytest.mark.medium
+            def test_without_container(settings):
+                assert settings['debug']
+            """
+        )
+
+        result = pytester.runpytest('-v', '--test-categories-enforcement=warn', '-W', 'default')
+
+        result.assert_outcomes(passed=2, warnings=1)
+        output = result.stdout.str()
+        assert "Medium test 'test_conftest_container.py::test_with_container" in output
+        assert "Medium test 'test_conftest_container.py::test_without_container" not in output
+
+    def it_warns_for_every_medium_test_that_uses_docker(
+        self,
+        pytester: pytest.Pytester,
+    ) -> None:
+        """Each medium test using docker warns, not just the first one in the session."""
+        pytester.makepyfile(docker='def from_env():\n    return object()\n')
+        pytester.makepyfile(
+            test_many_docker="""
+            import pytest
+            import docker
+
+            def make_client():
+                return docker.from_env()
+
+            @pytest.mark.medium
+            def test_first():
+                assert make_client() is not None
+
+            @pytest.mark.medium
+            def test_second():
+                import docker as sdk
+                assert sdk.from_env() is not None
+
+            @pytest.mark.medium
+            def test_does_not_use_docker():
+                assert True
+            """
+        )
+
+        result = pytester.runpytest('-v', '--test-categories-enforcement=warn', '-W', 'default')
+
+        result.assert_outcomes(passed=3, warnings=2)
+        output = result.stdout.str()
+        assert "Medium test 'test_many_docker.py::test_first" in output
+        assert "Medium test 'test_many_docker.py::test_second" in output
+        assert "Medium test 'test_many_docker.py::test_does_not_use_docker" not in output
+
+    def it_warns_for_fixtures_requested_with_getfixturevalue(
+        self,
+        pytester: pytest.Pytester,
+    ) -> None:
+        """A fixture requested dynamically through request.getfixturevalue() is inspected too."""
+        pytester.makepyfile(docker='def from_env():\n    return object()\n')
+        pytester.makeconftest("""
+            import pytest
+            import docker
+
+            @pytest.fixture
+            def docker_client():
+                return docker.from_env()
+        """)
+        pytester.makepyfile(
+            test_dynamic_fixture="""
+            import pytest
+
+            @pytest.mark.medium
+            def test_dynamic(request):
+                assert request.getfixturevalue('docker_client') is not None
+            """
+        )
+
+        result = pytester.runpytest('-v', '--test-categories-enforcement=warn', '-W', 'default')
+
+        result.assert_outcomes(passed=1, warnings=1)
+        assert "Medium test 'test_dynamic_fixture.py::test_dynamic" in result.stdout.str()
+
+    def it_warns_for_an_overriding_fixture_that_wraps_a_container_fixture(
+        self,
+        pytester: pytest.Pytester,
+    ) -> None:
+        """A module fixture that requests the conftest fixture it overrides runs (and uses) it."""
+        pytester.makepyfile(docker='def from_env():\n    return object()\n')
+        pytester.makeconftest("""
+            import pytest
+            import docker
+
+            @pytest.fixture
+            def client():
+                return docker.from_env()
+        """)
+        pytester.makepyfile(
+            test_override_wraps="""
+            import pytest
+
+            @pytest.fixture
+            def client(client):
+                return client
+
+            @pytest.mark.medium
+            def test_wrapped(client):
+                assert client is not None
+            """
+        )
+
+        result = pytester.runpytest('-v', '--test-categories-enforcement=warn', '-W', 'default')
+
+        result.assert_outcomes(passed=1, warnings=1)
+        assert "Medium test 'test_override_wraps.py::test_wrapped" in result.stdout.str()
+
+    def it_warns_for_test_class_helpers_and_module_level_helper_instances(
+        self,
+        pytester: pytest.Pytester,
+    ) -> None:
+        """self.helper() in a test class and a module-level helper instance are followed."""
+        pytester.makepyfile(docker='def from_env():\n    return object()\n')
+        pytester.makepyfile(
+            test_helpers="""
+            import pytest
+            import docker
+
+            class Stack:
+                def start(self):
+                    return docker.from_env()
+
+            stack = Stack()
+
+            @pytest.mark.medium
+            def test_module_instance():
+                assert stack.start() is not None
+
+            @pytest.mark.medium
+            class TestWithHelper:
+                def client(self):
+                    return docker.from_env()
+
+                def test_self_helper(self):
+                    assert self.client() is not None
+            """
+        )
+
+        result = pytester.runpytest('-v', '--test-categories-enforcement=warn', '-W', 'default')
+
+        result.assert_outcomes(passed=2, warnings=2)
+        output = result.stdout.str()
+        assert "Medium test 'test_helpers.py::test_module_instance" in output
+        assert "Medium test 'test_helpers.py::TestWithHelper::test_self_helper" in output
+
+    def it_does_not_warn_for_an_override_that_replaces_a_container_fixture__control(
+        self,
+        pytester: pytest.Pytester,
+    ) -> None:
+        """A module fixture that replaces the conftest container fixture outright uses no container.
+
+        PASSES ON BASE: the old detector never warned for collection-time imports at all.
+        """
+        pytester.makepyfile(docker='def from_env():\n    return object()\n')
+        pytester.makeconftest("""
+            import pytest
+            import docker
+
+            @pytest.fixture
+            def client():
+                return docker.from_env()
+        """)
+        pytester.makepyfile(
+            test_override_replaces="""
+            import pytest
+
+            @pytest.fixture
+            def client():
+                return object()
+
+            @pytest.mark.medium
+            def test_replaced(client):
+                assert client is not None
+            """
+        )
+
+        result = pytester.runpytest('-v', '--test-categories-enforcement=warn', '-W', 'default')
+
+        result.assert_outcomes(passed=1)
+        assert 'ExternalSystemsWarning' not in result.stdout.str()
+
+    def it_does_not_warn_for_large_tests_using_top_level_imports__control(
+        self,
+        pytester: pytest.Pytester,
+    ) -> None:
+        """Large tests stay exempt even when the package was imported at collection.
+
+        PASSES ON BASE: the old detector never warned for top-level imports, and large tests are never checked.
+        """
+        pytester.makepyfile(docker='def from_env():\n    return object()\n')
+        pytester.makepyfile(
+            test_large_top_level="""
+            import pytest
+            import docker
+
+            @pytest.mark.large
+            def test_large_uses_docker():
+                assert docker.from_env() is not None
+            """
+        )
+
+        result = pytester.runpytest('-v', '--test-categories-enforcement=warn', '-W', 'default')
+
+        result.assert_outcomes(passed=1)
+        assert 'ExternalSystemsWarning' not in result.stdout.str()
+
+    def it_does_not_warn_for_non_python_medium_items__control(
+        self,
+        pytester: pytest.Pytester,
+    ) -> None:
+        """Items without a Python test function (custom collectors) have no code to inspect.
+
+        PASSES ON BASE: the old detector only reported fresh imports, and this item imports nothing.
+        """
+        pytester.makeconftest("""
+            import pytest
+
+            class CustomItem(pytest.Item):
+                def runtest(self):
+                    pass
+
+                def reportinfo(self):
+                    return self.path, 0, 'custom'
+
+            class CustomFile(pytest.File):
+                def collect(self):
+                    item = CustomItem.from_parent(self, name='custom')
+                    item.add_marker(pytest.mark.medium)
+                    yield item
+
+            def pytest_collect_file(parent, file_path):
+                if file_path.suffix == '.custom':
+                    return CustomFile.from_parent(parent, path=file_path)
+                return None
+        """)
+        pytester.makefile('.custom', test_item='anything')
+
+        result = pytester.runpytest('-v', '--test-categories-enforcement=warn', '-W', 'default')
+
+        result.assert_outcomes(passed=1)
+        assert 'ExternalSystemsWarning' not in result.stdout.str()

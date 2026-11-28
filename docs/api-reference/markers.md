@@ -89,6 +89,8 @@ def test_example():
 |-----------|------|---------|-------------|
 | `allow_external_systems` | `bool` | `False` | Suppress warnings when using testcontainers or Docker |
 
+**External systems warning:** under `--test-categories-enforcement=warn|strict`, a medium test warns (`ExternalSystemsWarning`) when its code uses the `docker` or `testcontainers` packages. Detection is best-effort bytecode inspection of the test function and every fixture it used (including conftest, autouse and `request.getfixturevalue()` fixtures), following functions, classes and class instances defined in the same module and `self.<attribute>` lookups in test classes; packages first imported while the test runs are reported too. It does not follow helpers imported from other modules, objects passed in as arguments, attributes of other objects, or `getattr`/`eval` indirection, so a test can use Docker without a warning.
+
 **Best Practices:**
 
 - Test integration between components

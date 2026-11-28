@@ -1,7 +1,7 @@
 """Fake external systems detector adapter for testing.
 
 This module provides a test double implementation of ExternalSystemsDetectorPort
-that allows unit testing without actual sys.modules inspection.
+that allows unit testing without actual code or sys.modules inspection.
 
 The FakeExternalSystemsDetector provides:
 - Controllable simulation of external system imports
@@ -17,7 +17,7 @@ Example:
 
 See Also:
     - ExternalSystemsDetectorPort: The abstract interface in ports/external_systems.py
-    - ExternalSystemsDetector: Production adapter (inspects sys.modules)
+    - ExternalSystemsDetector: Production adapter (inspects test code and sys.modules)
     - FakeDatabaseBlocker: Similar test adapter pattern
 
 """

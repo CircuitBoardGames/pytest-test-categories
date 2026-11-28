@@ -9,8 +9,9 @@ prohibited) for medium tests. This module provides a warning mechanism when
 medium tests appear to use external containerized systems.
 
 The pattern enables:
-- Production adapter (`ExternalSystemsDetector`): Inspects sys.modules to detect
-  imports of testcontainers, docker, and similar libraries
+- Production adapter (`ExternalSystemsDetector`): Inspects the code of the test
+  and its fixtures, plus sys.modules, to detect use of testcontainers, docker,
+  and similar libraries
 - Test adapter (`FakeExternalSystemsDetector`): Controllable test double for
   unit testing
 
@@ -82,7 +83,7 @@ class ExternalSystemsDetectorPort(BaseModel, ABC):
     Following hexagonal architecture:
     - This port defines WHAT operations are available
     - Adapters define HOW they are implemented
-    - Production adapter: ExternalSystemsDetector (inspects sys.modules)
+    - Production adapter: ExternalSystemsDetector (inspects test code and sys.modules)
     - Test adapter: FakeExternalSystemsDetector (records simulated imports)
 
     The detector follows a state machine pattern:
