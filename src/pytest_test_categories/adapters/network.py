@@ -30,8 +30,10 @@ Address families covered by connect()/connect_ex():
 Out of scope (not intercepted):
     - sendto()/sendmsg() with a destination address, on a connectionless (e.g. SOCK_DGRAM) socket
       of any family: only connect() and connect_ex() are checked.
-    - socket.socketpair(), and sockets created before activation or by socket.fromfd(), which
-      are not instances of the patched class.
+    - sockets created before activation, and sockets made through a `socket` class bound earlier
+      (`from socket import socket` at import time): they are not instances of the patched class.
+      socket.socketpair() and socket.fromfd() are covered: the stdlib builds them from the
+      module's `socket` name, which is the patched class while the blocker is active.
 
 See Also:
     - NetworkBlockerPort: The abstract interface in ports/network.py

@@ -118,8 +118,10 @@ is reported as a violation against `unix:/var/run/docker.sock`.
 - `socket.socket.sendto` / `sendmsg` with a destination address: a connectionless (for example
   `SOCK_DGRAM`) socket can send without ever calling `connect()`, and this is not checked for any
   address family.
-- `socket.socketpair()`, and sockets created before the blocker activates or wrapped with
-  `socket.fromfd()`: these are not instances of the patched socket class.
+- Sockets created before the blocker activates, and sockets made through a `socket` class bound
+  earlier (`from socket import socket` at import time): these are not instances of the patched
+  socket class. `socket.socketpair()` and `socket.fromfd()` are covered, because the standard
+  library builds them from the module's `socket` name.
 
 ### Connection Interception
 
