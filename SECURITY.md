@@ -235,7 +235,7 @@ An internal security audit was conducted before the v1.0.0 release with the foll
 The plugin uses monkey-patching for resource isolation enforcement. This was reviewed for safety:
 - **Network blocking** (`adapters/network.py`): Patches `socket.socket` to intercept network connections
 - **Filesystem blocking** (`adapters/filesystem.py`): Patches `builtins.open`, `pathlib.Path`, `os`, and `shutil` functions
-- **Process blocking** (`adapters/process.py`): Patches `subprocess` and `multiprocessing.Process`
+- **Process blocking** (`adapters/process.py`): Patches `subprocess`, the `os` spawn, exec, `posix_spawn` and `fork` functions, `multiprocessing.Process`, and `ProcessPoolExecutor`
 - **Database blocking** (`adapters/database.py`): Patches database connection functions
 - **Sleep blocking** (`adapters/sleep.py`): Patches `time.sleep` and `asyncio.sleep`
 

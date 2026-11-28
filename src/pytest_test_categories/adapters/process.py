@@ -17,10 +17,18 @@ Intercepted Entry Points:
 - subprocess.check_output
 - os.system
 - os.popen
+- os.spawn* family (spawnl, spawnle, spawnlp, spawnlpe, spawnv, spawnve, spawnvp, spawnvpe)
+- os.exec* family (execl, execle, execlp, execlpe, execv, execve, execvp, execvpe)
+- os.posix_spawn, os.posix_spawnp
+- os.fork, os.forkpty (and so pty.fork and pty.spawn, which are built on them)
 - multiprocessing.Process
+- concurrent.futures.ProcessPoolExecutor
 
-Note: os.spawn* and os.exec* are both intercepted. The remaining uncovered path is
-are rarely used in modern Python code. They can be added based on user feedback.
+Not intercepted: code that calls a C extension which forks or spawns on its own, such as the
+private _posixsubprocess.fork_exec or a native library calling fork(2) directly. Those never pass
+through a Python-level name this blocker can replace. Neither does a reference bound before
+activation, such as `from os import fork` at import time: the blocker replaces the name on the
+module, not the copies taken from it earlier.
 
 Example:
     >>> blocker = SubprocessPatchingBlocker()
@@ -40,9 +48,11 @@ See Also:
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import multiprocessing
 import os
 import subprocess
+import threading
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -56,11 +66,12 @@ from pytest_test_categories.ports.process import ProcessBlockerPort
 from pytest_test_categories.types import TestSize
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
 
 
-# Every os.exec* entry point. All of them replace the current process image rather than returning,
-# which is why they need handling distinct from every other spawn this blocker intercepts.
 # The os.spawn* family. Unlike exec, these RETURN -- they fork and wait -- so they take the same
 # warn/strict semantics as every other spawn here: WARN records and lets the call proceed.
 _OS_SPAWN_NAMES = (
@@ -74,6 +85,22 @@ _OS_SPAWN_NAMES = (
     'spawnvpe',
 )
 
+# The low-level primitives the higher-level entry points are built on: subprocess.Popen calls
+# os.posix_spawn when it can, multiprocessing's fork start method and os.spawn* call os.fork, and
+# pty.fork calls os.forkpty. They are intercepted for direct callers, and stay quiet when reached
+# from inside another intercepted entry point, which has already reported the spawn.
+_OS_POSIX_SPAWN_NAMES = (
+    'posix_spawn',
+    'posix_spawnp',
+)
+
+_OS_FORK_NAMES = (
+    'fork',
+    'forkpty',
+)
+
+# Every os.exec* entry point. All of them replace the current process image rather than returning,
+# which is why they need handling distinct from every other spawn this blocker intercepts.
 _OS_EXEC_NAMES = (
     'execv',
     'execve',
@@ -95,7 +122,10 @@ class SubprocessPatchingBlocker(ProcessBlockerPort):
     - os.system, os.popen
     - os.spawn* family
     - os.exec* family
+    - os.posix_spawn, os.posix_spawnp
+    - os.fork, os.forkpty
     - multiprocessing.Process
+    - concurrent.futures.ProcessPoolExecutor
 
     The patching is reversible - deactivate() restores the original functions.
 
@@ -136,6 +166,8 @@ class SubprocessPatchingBlocker(ProcessBlockerPort):
         object.__setattr__(self, '_original_process_pool', None)
         object.__setattr__(self, '_original_os_exec', {})
         object.__setattr__(self, '_original_os_spawn', {})
+        object.__setattr__(self, '_original_os_primitives', {})
+        object.__setattr__(self, '_delegation', threading.local())
 
     def _do_activate(self, test_size: TestSize, enforcement_mode: EnforcementMode) -> None:
         """Install subprocess/os wrappers to intercept process spawns.
@@ -163,6 +195,11 @@ class SubprocessPatchingBlocker(ProcessBlockerPort):
         object.__setattr__(self, '_original_process_pool', concurrent.futures.ProcessPoolExecutor.__init__)
         object.__setattr__(self, '_original_os_exec', {name: getattr(os, name) for name in _OS_EXEC_NAMES})
         object.__setattr__(self, '_original_os_spawn', {name: getattr(os, name) for name in _OS_SPAWN_NAMES if hasattr(os, name)})
+        object.__setattr__(
+            self,
+            '_original_os_primitives',
+            {name: getattr(os, name) for name in (*_OS_POSIX_SPAWN_NAMES, *_OS_FORK_NAMES) if hasattr(os, name)},
+        )
 
         # Install patches
         subprocess.Popen = self._create_patched_popen()  # type: ignore[misc,assignment]
@@ -178,6 +215,11 @@ class SubprocessPatchingBlocker(ProcessBlockerPort):
             setattr(os, exec_name, self._create_patched_os_exec(exec_name))
         for spawn_name in object.__getattribute__(self, '_original_os_spawn'):
             setattr(os, spawn_name, self._create_patched_os_spawn(spawn_name))
+        for primitive_name in object.__getattribute__(self, '_original_os_primitives'):
+            if primitive_name in _OS_FORK_NAMES:
+                setattr(os, primitive_name, self._create_patched_os_fork(primitive_name))
+            else:
+                setattr(os, primitive_name, self._create_patched_os_posix_spawn(primitive_name))
 
     def _do_deactivate(self) -> None:
         """Restore the original subprocess/os functions.
@@ -229,9 +271,30 @@ class SubprocessPatchingBlocker(ProcessBlockerPort):
         for exec_name, exec_fn in (original_os_exec or {}).items():
             setattr(os, exec_name, exec_fn)
 
-        original_os_spawn = object.__getattribute__(self, '_original_os_spawn')
-        for spawn_name, spawn_fn in (original_os_spawn or {}).items():
+        original_os_spawn = object.__getattribute__(self, '_original_os_spawn') or {}
+        original_os_primitives = object.__getattribute__(self, '_original_os_primitives') or {}
+        for spawn_name, spawn_fn in {**original_os_spawn, **original_os_primitives}.items():
             setattr(os, spawn_name, spawn_fn)
+
+    @contextlib.contextmanager
+    def _delegating(self) -> Iterator[None]:
+        """Mark this thread as inside an intercepted entry point that has already been checked.
+
+        Popen, os.spawn* and multiprocessing.Process reach os.posix_spawn or os.fork internally.
+        Without this, a WARN-mode spawn through them would be recorded twice: once by the entry
+        point the test called and again by the primitive under it. Thread-local, so a fork in
+        another thread is still reported; per blocker, so nested blockers each report once.
+        """
+        delegation = object.__getattribute__(self, '_delegation')
+        delegation.depth = getattr(delegation, 'depth', 0) + 1
+        try:
+            yield
+        finally:
+            delegation.depth -= 1
+
+    def _is_delegating(self) -> bool:
+        """Return True when this thread is inside an entry point this blocker already checked."""
+        return getattr(object.__getattribute__(self, '_delegation'), 'depth', 0) > 0
 
     def _do_check_spawn_allowed(self, command: str, args: tuple[str, ...]) -> bool:  # noqa: ARG002
         """Check if process spawn is allowed by test size rules.
@@ -313,6 +376,7 @@ class SubprocessPatchingBlocker(ProcessBlockerPort):
         object.__setattr__(self, '_original_process_pool', None)
         object.__setattr__(self, '_original_os_exec', {})
         object.__setattr__(self, '_original_os_spawn', {})
+        object.__setattr__(self, '_original_os_primitives', {})
 
         super().reset()
         self.current_test_size = None
@@ -362,7 +426,8 @@ class SubprocessPatchingBlocker(ProcessBlockerPort):
                         command, cmd_args, blocker.current_test_nodeid, 'subprocess.Popen'
                     )
 
-                super().__init__(args, *pargs, **kwargs)
+                with blocker._delegating():  # noqa: SLF001
+                    super().__init__(args, *pargs, **kwargs)
 
         return BlockingPopen
 
@@ -552,9 +617,64 @@ class SubprocessPatchingBlocker(ProcessBlockerPort):
             if not blocker._do_check_spawn_allowed(command, ()):  # noqa: SLF001
                 blocker._do_on_violation(command, (), blocker.current_test_nodeid, f'os.{name}')  # noqa: SLF001
 
-            return original(mode, path, *args, **kwargs)
+            with blocker._delegating():  # noqa: SLF001
+                return original(mode, path, *args, **kwargs)
 
         return patched_os_spawn
+
+    def _create_patched_os_posix_spawn(self, name: str) -> Callable[..., Any]:
+        """Create an os.posix_spawn/os.posix_spawnp wrapper that intercepts process spawns.
+
+        These return the child's pid, so they follow the ordinary rules: STRICT raises through
+        _do_on_violation, WARN records and allows the spawn to proceed. A call made by
+        subprocess.Popen on this thread was already checked there and is passed straight through.
+
+        Args:
+            name: The os.posix_spawn* function being wrapped.
+
+        Returns:
+            A wrapper that checks permissions before delegating.
+
+        """
+        blocker = self
+
+        def patched_os_posix_spawn(path: Any, argv: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            """Check permissions then delegate to the real os.posix_spawn*."""
+            original = object.__getattribute__(blocker, '_original_os_primitives')[name]
+            command = str(path)
+            _, cmd_args = blocker._extract_command_and_args(argv)  # noqa: SLF001
+            if not blocker._is_delegating() and not blocker._do_check_spawn_allowed(command, cmd_args):  # noqa: SLF001
+                blocker._do_on_violation(command, cmd_args, blocker.current_test_nodeid, f'os.{name}')  # noqa: SLF001
+
+            return original(path, argv, *args, **kwargs)
+
+        return patched_os_posix_spawn
+
+    def _create_patched_os_fork(self, name: str) -> Callable[..., Any]:
+        """Create an os.fork/os.forkpty wrapper that intercepts process creation.
+
+        STRICT raises before any child exists. WARN records and forks, like every other spawn
+        here that returns. A fork made by os.spawn* or multiprocessing.Process on this thread was
+        already checked there and is passed straight through.
+
+        Args:
+            name: The os.fork* function being wrapped.
+
+        Returns:
+            A wrapper that checks permissions before delegating.
+
+        """
+        blocker = self
+
+        def patched_os_fork(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            """Check permissions then delegate to the real os.fork*."""
+            original = object.__getattribute__(blocker, '_original_os_primitives')[name]
+            if not blocker._is_delegating() and not blocker._do_check_spawn_allowed(name, ()):  # noqa: SLF001
+                blocker._do_on_violation(name, (), blocker.current_test_nodeid, f'os.{name}')  # noqa: SLF001
+
+            return original(*args, **kwargs)
+
+        return patched_os_fork
 
     def _create_patched_os_exec(self, name: str) -> Callable[..., Any]:
         """Create an os.exec* wrapper that reports instead of replacing this process.
@@ -669,6 +789,7 @@ class SubprocessPatchingBlocker(ProcessBlockerPort):
                         target_name, (), blocker.current_test_nodeid, 'multiprocessing.Process'
                     )
 
-                super().start()
+                with blocker._delegating():  # noqa: SLF001
+                    super().start()
 
         return BlockingProcess

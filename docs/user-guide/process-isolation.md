@@ -93,9 +93,18 @@ The following process spawning entry points are intercepted:
 **os module:**
 - `os.system` - Run command in shell
 - `os.popen` - Open pipe to/from command
+- `os.spawn*` family (`spawnl`, `spawnle`, `spawnlp`, `spawnlpe`, `spawnv`, `spawnve`, `spawnvp`, `spawnvpe`)
+- `os.exec*` family (`execl`, `execle`, `execlp`, `execlpe`, `execv`, `execve`, `execvp`, `execvpe`) - always raises when blocked, even in WARN mode, because the call would replace the test process
+- `os.posix_spawn`, `os.posix_spawnp` - Low-level spawn primitives
+- `os.fork`, `os.forkpty` - Low-level fork primitives (this also covers `pty.fork` and `pty.spawn`)
 
-**multiprocessing module:**
+**multiprocessing and concurrent.futures:**
 - `multiprocessing.Process` - Spawn new Python interpreter process
+- `concurrent.futures.ProcessPoolExecutor` - Process pool
+
+A spawn reported by a high-level entry point (for example `os.spawnv` or `multiprocessing.Process`) is not reported a second time by the `os.fork` or `os.posix_spawn` call it makes underneath.
+
+**Not intercepted:** C extensions that fork or spawn on their own, such as the private `_posixsubprocess.fork_exec` or a native library calling `fork(2)` directly. A reference bound before activation, such as `from os import fork` at import time, is not intercepted either.
 
 ### Spawn Interception
 

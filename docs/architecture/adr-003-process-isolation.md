@@ -355,15 +355,14 @@ The following entry points are intercepted:
 - `os.system` (function wrapper)
 - `os.popen` (function wrapper)
 - `multiprocessing.Process` (class replacement)
+- `concurrent.futures.ProcessPoolExecutor.__init__` (method wrapper)
+- `os.spawn*` family (spawnl, spawnle, spawnlp, spawnlpe, spawnv, spawnve, spawnvp, spawnvpe) (function wrappers, added later)
+- `os.exec*` family (execl, execle, execlp, execlpe, execv, execve, execvp, execvpe) (function wrappers that raise even in WARN mode, added later)
+- `os.posix_spawn`, `os.posix_spawnp`, `os.fork`, `os.forkpty` (function wrappers, added later). These are the primitives the higher-level entry points are built on, so a call reached from inside another intercepted entry point on the same thread is passed through rather than reported twice.
 
-### Not Intercepted (Future Work)
+### Not Intercepted
 
-The following are not intercepted in the initial implementation:
-
-- `os.spawn*` family (spawnl, spawnle, spawnlp, spawnlpe, spawnv, spawnve, spawnvp, spawnvpe)
-- `os.exec*` family (execl, execle, execlp, execlpe, execv, execve, execvp, execvpe)
-
-These are rarely used in modern Python code. They can be added based on user feedback.
+The initial implementation left the `os.spawn*` and `os.exec*` families uncovered; both have since been added, along with the `posix_spawn` and `fork` primitives. What remains uncovered is code that forks or spawns from C without going through a patchable Python name, such as the private `_posixsubprocess.fork_exec` or a native library calling `fork(2)` directly.
 
 ### Thread Safety Considerations
 

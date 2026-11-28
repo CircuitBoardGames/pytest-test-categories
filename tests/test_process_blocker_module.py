@@ -20,6 +20,8 @@ from __future__ import annotations
 import multiprocessing
 import os
 import subprocess
+import threading
+from typing import TYPE_CHECKING
 
 import pytest
 from icontract import ViolationError
@@ -33,6 +35,9 @@ from pytest_test_categories.ports.network import (
 )
 from pytest_test_categories.ports.process import SpawnAttempt
 from pytest_test_categories.types import TestSize
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 @pytest.mark.small
@@ -981,3 +986,191 @@ class DescribeOsExecInterception:
 
         assert all(patched[name] is not originals[name] for name in originals), 'not every exec name was patched'
         assert all(getattr(os, name) is originals[name] for name in originals), 'not every exec name was restored'
+
+
+_FAKE_PID = 4242
+
+
+def _fake_primitive(name: str, calls: list[str]) -> object:
+    """Return a stand-in for os.<name> that records the call instead of creating a process."""
+    result = (_FAKE_PID, 99) if name == 'forkpty' else _FAKE_PID
+
+    def fake(*args: object, **kwargs: object) -> object:  # noqa: ARG001
+        calls.append(name)
+        return result
+
+    return fake
+
+
+_PRIMITIVE_CALLS: dict[str, Callable[[], object]] = {
+    'posix_spawn': lambda: os.posix_spawn('/bin/true', ['/bin/true', '-x'], os.environ),
+    'posix_spawnp': lambda: os.posix_spawnp('true', ['true', '-x'], os.environ),
+    'fork': lambda: os.fork(),
+    'forkpty': lambda: os.forkpty(),
+}
+
+
+@pytest.mark.small
+class DescribeOsForkAndPosixSpawnInterception:
+    """os.posix_spawn*, os.fork and os.forkpty create children directly and must be intercepted.
+
+    Each primitive is replaced with a recording stub BEFORE activate(), so the blocker stores the
+    stub as the original: a missed interception records a call instead of forking this process.
+    `raising=False` lets the stub stand in on a platform that lacks the primitive.
+
+    The stubs go through `pytest.MonkeyPatch.context()`, not the `monkeypatch` fixture: this
+    suite's own process blocker has already patched these names for the call phase, and a fixture
+    undoing at teardown would put that blocker's wrapper back after the plugin restored the real one.
+    """
+
+    @pytest.mark.parametrize('name', list(_PRIMITIVE_CALLS))
+    def it_raises_before_the_child_exists_in_strict_mode(self, name: str) -> None:
+        """A small test calling the primitive gets an error, and the real primitive never runs."""
+        calls: list[str] = []
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(os, name, _fake_primitive(name, calls), raising=False)
+            blocker = SubprocessPatchingBlocker()
+            blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+            try:
+                with pytest.raises(SubprocessViolationError) as exc_info:
+                    _PRIMITIVE_CALLS[name]()
+            finally:
+                blocker.deactivate()
+
+        assert exc_info.value.method == f'os.{name}'
+        assert calls == []
+
+    def it_reports_the_posix_spawn_path_and_arguments(self) -> None:
+        """The violation names the executable and argv the test tried to run."""
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(os, 'posix_spawn', _fake_primitive('posix_spawn', []), raising=False)
+            blocker = SubprocessPatchingBlocker()
+            blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+            try:
+                with pytest.raises(SubprocessViolationError) as exc_info:
+                    os.posix_spawn('/bin/sh', ['/bin/sh', '-c', 'true'], os.environ)
+            finally:
+                blocker.deactivate()
+
+        assert exc_info.value.command == '/bin/sh'
+        assert exc_info.value.command_args == ('-c', 'true')
+
+    @pytest.mark.parametrize('name', list(_PRIMITIVE_CALLS))
+    def it_records_and_delegates_in_warn_mode(self, name: str) -> None:
+        """Unlike exec, these return, so WARN records one violation and lets the call proceed."""
+        calls: list[str] = []
+        violations: list[str] = []
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(os, name, _fake_primitive(name, calls), raising=False)
+            blocker = SubprocessPatchingBlocker()
+            blocker.violation_callback = lambda _kind, _nodeid, details, **_kw: violations.append(details)
+            blocker.activate(TestSize.SMALL, EnforcementMode.WARN)
+            try:
+                _PRIMITIVE_CALLS[name]()
+            finally:
+                blocker.deactivate()
+
+        assert calls == [name]
+        assert len(violations) == 1
+        assert f'os.{name}' in violations[0]
+
+    @pytest.mark.parametrize('name', list(_PRIMITIVE_CALLS))
+    def it_delegates_when_the_size_allows_spawning__control(self, name: str) -> None:
+        """A medium test's call is passed through untouched.
+
+        PASSES ON BASE: nothing wrapped these names before, so the call already reached the original.
+        """
+        calls: list[str] = []
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(os, name, _fake_primitive(name, calls), raising=False)
+            blocker = SubprocessPatchingBlocker()
+            blocker.activate(TestSize.MEDIUM, EnforcementMode.STRICT)
+            try:
+                _PRIMITIVE_CALLS[name]()
+            finally:
+                blocker.deactivate()
+
+        assert calls == [name]
+
+    def it_reports_an_os_spawn_once_although_it_forks_underneath__control(self) -> None:
+        """os.spawn* is built on os.fork on POSIX; under WARN the one spawn is one violation, not two.
+
+        PASSES ON BASE: os.fork was not wrapped, so nothing could report the spawn a second time.
+        """
+        calls: list[str] = []
+        violations: list[str] = []
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(os, 'fork', _fake_primitive('fork', calls), raising=False)
+            # Stands in for the stdlib os.spawnv, which forks through the same module attribute.
+            mp.setattr(os, 'spawnv', lambda _mode, _path, _args: os.fork())
+            blocker = SubprocessPatchingBlocker()
+            blocker.violation_callback = lambda _kind, _nodeid, details, **_kw: violations.append(details)
+            blocker.activate(TestSize.SMALL, EnforcementMode.WARN)
+            try:
+                pid = os.spawnv(os.P_NOWAIT, '/bin/true', ['true'])  # noqa: S606
+            finally:
+                blocker.deactivate()
+
+        assert pid == _FAKE_PID
+        assert calls == ['fork']
+        assert len(violations) == 1
+        assert 'os.spawnv' in violations[0]
+
+    def it_reports_a_multiprocessing_start_once_although_it_forks_underneath__control(self) -> None:
+        """The fork start method calls os.fork; under WARN the one Process is one violation.
+
+        PASSES ON BASE: os.fork was not wrapped, so nothing could report the start a second time.
+        """
+        calls: list[str] = []
+        violations: list[str] = []
+        original_process = multiprocessing.Process
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(os, 'fork', _fake_primitive('fork', calls), raising=False)
+            mp.setattr(original_process, 'start', lambda _self: os.fork())
+            blocker = SubprocessPatchingBlocker()
+            blocker.violation_callback = lambda _kind, _nodeid, details, **_kw: violations.append(details)
+            blocker.activate(TestSize.SMALL, EnforcementMode.WARN)
+            try:
+                multiprocessing.Process(target=print).start()
+            finally:
+                blocker.deactivate()
+
+        assert calls == ['fork']
+        assert len(violations) == 1
+        assert 'multiprocessing.Process' in violations[0]
+
+    def it_restores_every_primitive_on_deactivate(self) -> None:
+        """All four primitives are put back, not just the one that was called."""
+        names = [name for name in _PRIMITIVE_CALLS if hasattr(os, name)]
+        originals = {name: getattr(os, name) for name in names}
+        blocker = SubprocessPatchingBlocker()
+        blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+        patched = {name: getattr(os, name) for name in names}
+        blocker.deactivate()
+
+        assert all(patched[name] is not originals[name] for name in names), 'not every primitive was patched'
+        assert all(getattr(os, name) is originals[name] for name in names), 'not every primitive was restored'
+
+
+@pytest.mark.medium
+class DescribeOsPrimitivePassThroughAcrossThreads:
+    """Medium because it starts a thread, which this suite's own monitor warns about in small tests."""
+
+    def it_still_reports_a_fork_from_another_thread_while_one_thread_delegates(self) -> None:
+        """The pass-through is per thread: a thread inside Popen does not excuse a fork elsewhere."""
+        violations: list[str] = []
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(os, 'fork', _fake_primitive('fork', []), raising=False)
+            blocker = SubprocessPatchingBlocker()
+            blocker.violation_callback = lambda _kind, _nodeid, details, **_kw: violations.append(details)
+            blocker.activate(TestSize.SMALL, EnforcementMode.WARN)
+            try:
+                with blocker._delegating():
+                    worker = threading.Thread(target=os.fork)
+                    worker.start()
+                    worker.join()
+            finally:
+                blocker.deactivate()
+
+        assert len(violations) == 1
+        assert 'os.fork' in violations[0]
