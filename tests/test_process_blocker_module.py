@@ -17,6 +17,7 @@ test values for testing argument handling, not actual insecure temp file usage.
 
 from __future__ import annotations
 
+import concurrent.futures.process
 import multiprocessing
 import os
 import subprocess
@@ -28,6 +29,7 @@ from icontract import ViolationError
 
 from pytest_test_categories.adapters.fake_process import FakeProcessBlocker
 from pytest_test_categories.adapters.process import SubprocessPatchingBlocker
+from pytest_test_categories.adapters.threading import ThreadPatchingMonitor
 from pytest_test_categories.exceptions import SubprocessViolationError
 from pytest_test_categories.ports.network import (
     BlockerState,
@@ -1121,20 +1123,22 @@ class DescribeOsForkAndPosixSpawnInterception:
 
         PASSES ON BASE: os.fork was not wrapped, so a worker launch could not be reported at all.
         """
-        from concurrent.futures import ProcessPoolExecutor
-
+        # The defining module's class, which every pool instance launches through. The public name
+        # may hold the plugin's own thread-monitor subclass while this test runs; point it back.
+        pool_class = concurrent.futures.process.ProcessPoolExecutor
         launch = '_spawn_process'
         calls: list[str] = []
         violations: list[str] = []
         with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(concurrent.futures, 'ProcessPoolExecutor', pool_class)
             mp.setattr(os, 'fork', _fake_primitive('fork', calls), raising=False)
             # Stands in for the stdlib worker launch, which forks through the same module attribute.
-            mp.setattr(ProcessPoolExecutor, launch, lambda _pool: os.fork(), raising=False)
+            mp.setattr(pool_class, launch, lambda _pool: os.fork(), raising=False)
             blocker = SubprocessPatchingBlocker()
             blocker.violation_callback = lambda _kind, _nodeid, details, **_kw: violations.append(details)
             blocker.activate(TestSize.SMALL, EnforcementMode.WARN)
             try:
-                pid = getattr(ProcessPoolExecutor, launch)(object())
+                pid = getattr(pool_class, launch)(object())
             finally:
                 blocker.deactivate()
 
@@ -1226,3 +1230,57 @@ class DescribeOsPrimitivePassThroughAcrossThreads:
 
         assert len(violations) == 1
         assert 'os.fork' in violations[0]
+
+
+@pytest.mark.small
+class DescribeProcessPoolPatchingAlongsideThreadMonitor:
+    """The pool patches land on the real class whatever the thread monitor did to the public name.
+
+    The thread monitor rebinds `concurrent.futures.ProcessPoolExecutor` to a subclass while it is
+    active. Every case first points that name at the real class (the plugin's own monitor may hold
+    it while this test runs) and pins the real class's attributes in a MonkeyPatch context, so a
+    failing case cannot leave the class patched for the rest of the session.
+    """
+
+    @pytest.mark.parametrize('attribute', ['__init__', '_spawn_process'])
+    @pytest.mark.parametrize('release', ['deactivate', 'reset'])
+    def it_restores_the_real_pool_class_when_released_before_the_thread_monitor(
+        self, release: str, attribute: str
+    ) -> None:
+        """Releasing the blocker while the monitor's subclass holds the name still restores the real class."""
+        pool_class = concurrent.futures.process.ProcessPoolExecutor
+        original = pool_class.__dict__[attribute]
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(concurrent.futures, 'ProcessPoolExecutor', pool_class)
+            mp.setattr(pool_class, attribute, original)
+            blocker = SubprocessPatchingBlocker()
+            monitor = ThreadPatchingMonitor()
+            blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+            monitor.activate(TestSize.SMALL, EnforcementMode.WARN)
+            try:
+                getattr(blocker, release)()
+            finally:
+                monitor.deactivate()
+
+            restored = pool_class.__dict__[attribute]
+
+        assert restored is original
+
+    def it_blocks_a_pool_imported_before_activation_when_the_thread_monitor_activated_first(self) -> None:
+        """A blocker activated under the monitor still patches the class that early imports hold."""
+        pool_class = concurrent.futures.process.ProcessPoolExecutor
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(concurrent.futures, 'ProcessPoolExecutor', pool_class)
+            # Stands in for the real __init__, so the unfixed path does not build a real pool.
+            mp.setattr(pool_class, '__init__', lambda _self, *_a, **_kw: None)
+            mp.setattr(pool_class, '_spawn_process', pool_class.__dict__['_spawn_process'])
+            monitor = ThreadPatchingMonitor()
+            blocker = SubprocessPatchingBlocker()
+            monitor.activate(TestSize.SMALL, EnforcementMode.WARN)
+            blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+            try:
+                with pytest.raises(SubprocessViolationError):
+                    pool_class()
+            finally:
+                blocker.deactivate()
+                monitor.deactivate()

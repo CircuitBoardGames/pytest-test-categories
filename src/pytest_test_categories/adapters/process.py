@@ -48,6 +48,7 @@ See Also:
 from __future__ import annotations
 
 import concurrent.futures
+import concurrent.futures.process
 import contextlib
 import multiprocessing
 import os
@@ -165,6 +166,7 @@ class SubprocessPatchingBlocker(ProcessBlockerPort):
         object.__setattr__(self, '_original_os_system', None)
         object.__setattr__(self, '_original_os_popen', None)
         object.__setattr__(self, '_original_mp_process', None)
+        object.__setattr__(self, '_process_pool_class', None)
         object.__setattr__(self, '_original_process_pool', None)
         object.__setattr__(self, '_original_pool_spawn_process', None)
         object.__setattr__(self, '_original_os_exec', {})
@@ -195,11 +197,16 @@ class SubprocessPatchingBlocker(ProcessBlockerPort):
         object.__setattr__(self, '_original_os_system', os.system)
         object.__setattr__(self, '_original_os_popen', os.popen)
         object.__setattr__(self, '_original_mp_process', multiprocessing.Process)
-        object.__setattr__(self, '_original_process_pool', concurrent.futures.ProcessPoolExecutor.__init__)
+        # Pinned from the defining module, not the public name: the thread monitor rebinds
+        # `concurrent.futures.ProcessPoolExecutor` to a subclass while it is active, so the name may
+        # not be the real class now or at restore time. Patch and restore act on this one object.
+        pool_class = concurrent.futures.process.ProcessPoolExecutor
+        object.__setattr__(self, '_process_pool_class', pool_class)
+        object.__setattr__(self, '_original_process_pool', pool_class.__init__)
         object.__setattr__(
             self,
             '_original_pool_spawn_process',
-            getattr(concurrent.futures.ProcessPoolExecutor, _POOL_SPAWN_METHOD, None),
+            getattr(pool_class, _POOL_SPAWN_METHOD, None),
         )
         object.__setattr__(self, '_original_os_exec', {name: getattr(os, name) for name in _OS_EXEC_NAMES})
         object.__setattr__(self, '_original_os_spawn', {name: getattr(os, name) for name in _OS_SPAWN_NAMES if hasattr(os, name)})
@@ -218,10 +225,10 @@ class SubprocessPatchingBlocker(ProcessBlockerPort):
         os.system = self._create_patched_os_system()  # type: ignore[assignment]
         os.popen = self._create_patched_os_popen()
         multiprocessing.Process = self._create_patched_mp_process()  # type: ignore[misc,assignment]
-        concurrent.futures.ProcessPoolExecutor.__init__ = self._create_patched_process_pool_init()  # type: ignore[method-assign]
+        pool_class.__init__ = self._create_patched_process_pool_init()  # type: ignore[method-assign]
         if object.__getattribute__(self, '_original_pool_spawn_process') is not None:
             patched_launch = self._create_patched_pool_spawn_process()
-            setattr(concurrent.futures.ProcessPoolExecutor, _POOL_SPAWN_METHOD, patched_launch)
+            setattr(pool_class, _POOL_SPAWN_METHOD, patched_launch)
         for exec_name in _OS_EXEC_NAMES:
             setattr(os, exec_name, self._create_patched_os_exec(exec_name))
         for spawn_name in object.__getattribute__(self, '_original_os_spawn'):
@@ -274,9 +281,10 @@ class SubprocessPatchingBlocker(ProcessBlockerPort):
         if original_mp_process is not None:
             multiprocessing.Process = original_mp_process  # type: ignore[misc]
 
+        pool_class = object.__getattribute__(self, '_process_pool_class')
         original_process_pool = object.__getattribute__(self, '_original_process_pool')
-        if original_process_pool is not None:
-            concurrent.futures.ProcessPoolExecutor.__init__ = original_process_pool  # type: ignore[method-assign]
+        if pool_class is not None and original_process_pool is not None:
+            pool_class.__init__ = original_process_pool
         self._restore_pool_spawn_process()
 
         original_os_exec = object.__getattribute__(self, '_original_os_exec')
@@ -385,6 +393,7 @@ class SubprocessPatchingBlocker(ProcessBlockerPort):
         object.__setattr__(self, '_original_os_system', None)
         object.__setattr__(self, '_original_os_popen', None)
         object.__setattr__(self, '_original_mp_process', None)
+        object.__setattr__(self, '_process_pool_class', None)
         object.__setattr__(self, '_original_process_pool', None)
         object.__setattr__(self, '_original_pool_spawn_process', None)
         object.__setattr__(self, '_original_os_exec', {})
@@ -580,7 +589,10 @@ class SubprocessPatchingBlocker(ProcessBlockerPort):
         `from concurrent.futures import ProcessPoolExecutor` at import time, which binds the class
         object before any blocker activates -- so replacing the module attribute is invisible to
         them. Patching __init__ on the class itself reaches every reference, however it was
-        imported.
+        imported. The class is the one pinned at activation from `concurrent.futures.process`, never
+        whatever the public name points at: the thread monitor rebinds that name to a subclass, and
+        patching or restoring through it would leave the real class patched or unpatched depending
+        on which adapter activated and released first.
 
         AND AT CONSTRUCTION, NOT AT SUBMIT: a pool touches the filesystem (semaphores, shared
         memory) before it starts a process, so without this the filesystem blocker reported first
@@ -609,10 +621,11 @@ class SubprocessPatchingBlocker(ProcessBlockerPort):
         return patched_init
 
     def _restore_pool_spawn_process(self) -> None:
-        """Put the pool's worker-launch method back, where this Python has one."""
+        """Put the pool's worker-launch method back on the pinned class, where this Python has one."""
+        pool_class = object.__getattribute__(self, '_process_pool_class')
         original = object.__getattribute__(self, '_original_pool_spawn_process')
-        if original is not None:
-            setattr(concurrent.futures.ProcessPoolExecutor, _POOL_SPAWN_METHOD, original)
+        if pool_class is not None and original is not None:
+            setattr(pool_class, _POOL_SPAWN_METHOD, original)
 
     def _create_patched_pool_spawn_process(self) -> Callable[..., Any]:
         """Mark a pool's worker launch as delegated, so its forks are not reported again.
