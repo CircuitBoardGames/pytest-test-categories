@@ -291,3 +291,32 @@ class DescribeConfiguredTargetsInPytestRun:
         )
 
         result.assert_outcomes(passed=4)
+
+    @pytest.mark.parametrize(
+        ('args', 'ini'),
+        [
+            pytest.param(['--test-categories-small-target=150'], '', id='cli-target-out-of-range'),
+            pytest.param(['--test-categories-tolerance=0'], '', id='cli-tolerance-zero'),
+            pytest.param([], 'test_categories_small_target = abc', id='ini-target-not-a-number'),
+        ],
+    )
+    def it_reports_an_invalid_target_as_a_usage_error(
+        self, pytester: pytest.Pytester, args: list[str], ini: str
+    ) -> None:
+        """A target value the plugin cannot use stops the run with a usage error, not an internal error."""
+        pytester.makeini(f'[pytest]\n{ini}\n')
+        pytester.makepyfile(
+            test_example="""
+            import pytest
+
+            @pytest.mark.small
+            def test_small():
+                assert True
+            """
+        )
+
+        result = pytester.runpytest(*args)
+
+        assert result.ret == pytest.ExitCode.USAGE_ERROR
+        result.stderr.fnmatch_lines(['*Invalid distribution target options*'])
+        assert 'INTERNALERROR' not in result.stdout.str() + result.stderr.str()

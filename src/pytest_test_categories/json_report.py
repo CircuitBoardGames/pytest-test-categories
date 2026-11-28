@@ -50,7 +50,11 @@ class DistributionSizeEntry(BaseModel):
 
     count: int = Field(ge=0)
     percentage: float = Field(ge=0.0, le=100.0)
-    target: float | None = Field(ge=0.0, le=100.0)
+    target: float | None = Field(
+        ge=0.0,
+        le=100.0,
+        description='Configured target percentage; null where the category has no target of its own (large, xlarge).',
+    )
 
 
 class HermeticityViolationsSummary(BaseModel):

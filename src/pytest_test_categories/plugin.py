@@ -267,7 +267,16 @@ def pytest_configure(config: pytest.Config) -> None:
     # Resolve distribution configuration from CLI and ini options. PluginState
     # always starts with DEFAULT_DISTRIBUTION_CONFIG, so this must not be
     # guarded by an "is None" check or the configured targets never apply.
-    session_state.distribution_config = _get_distribution_config(config)
+    try:
+        session_state.distribution_config = _get_distribution_config(config)
+    except (
+        ValueError
+    ) as e:  # non-numeric ini text, or a set DistributionConfig rejects (pydantic's error is a ValueError)
+        msg = (
+            'Invalid distribution target options (--test-categories-small-target, -medium-target, '
+            f'-large-target, --test-categories-tolerance, or the matching ini settings): {e}'
+        )
+        raise pytest.UsageError(msg) from e
 
     # Register size markers
     for size in TestSize:
