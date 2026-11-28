@@ -1116,6 +1116,58 @@ class DescribeOsForkAndPosixSpawnInterception:
         assert len(violations) == 1
         assert 'os.spawnv' in violations[0]
 
+    def it_does_not_report_a_pool_worker_launch_again__control(self) -> None:
+        """A pool is reported at construction; the forks that start its workers are not reported again.
+
+        PASSES ON BASE: os.fork was not wrapped, so a worker launch could not be reported at all.
+        """
+        from concurrent.futures import ProcessPoolExecutor
+
+        launch = '_spawn_process'
+        calls: list[str] = []
+        violations: list[str] = []
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(os, 'fork', _fake_primitive('fork', calls), raising=False)
+            # Stands in for the stdlib worker launch, which forks through the same module attribute.
+            mp.setattr(ProcessPoolExecutor, launch, lambda _pool: os.fork(), raising=False)
+            blocker = SubprocessPatchingBlocker()
+            blocker.violation_callback = lambda _kind, _nodeid, details, **_kw: violations.append(details)
+            blocker.activate(TestSize.SMALL, EnforcementMode.WARN)
+            try:
+                pid = getattr(ProcessPoolExecutor, launch)(object())
+            finally:
+                blocker.deactivate()
+
+        assert pid == _FAKE_PID
+        assert calls == ['fork']
+        assert violations == []
+
+    def it_reports_a_popen_once_although_it_posix_spawns_underneath__control(self) -> None:
+        """Popen reaches os.posix_spawn on current CPython; under WARN the one Popen is one violation.
+
+        PASSES ON BASE: os.posix_spawn was not wrapped, so nothing could report the Popen a second time.
+        """
+        calls: list[str] = []
+        violations: list[str] = []
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(os, 'posix_spawn', _fake_primitive('posix_spawn', calls), raising=False)
+            # Stands in for the stdlib Popen.__init__, which spawns through the same module attribute.
+            mp.setattr(
+                subprocess.Popen,
+                '__init__',
+                lambda _self, *_a, **_kw: calls.append(str(os.posix_spawn('/bin/true', ['true'], {}))),
+            )
+            blocker = SubprocessPatchingBlocker()
+            blocker.violation_callback = lambda _kind, _nodeid, details, **_kw: violations.append(details)
+            blocker.activate(TestSize.SMALL, EnforcementMode.WARN)
+            try:
+                subprocess.Popen(['true'])  # noqa: S607
+            finally:
+                blocker.deactivate()
+
+        assert calls == ['posix_spawn', str(_FAKE_PID)]
+        assert len(violations) == 1
+
     def it_reports_a_multiprocessing_start_once_although_it_forks_underneath__control(self) -> None:
         """The fork start method calls os.fork; under WARN the one Process is one violation.
 

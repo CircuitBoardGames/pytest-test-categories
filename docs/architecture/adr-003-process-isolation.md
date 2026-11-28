@@ -90,7 +90,7 @@ We can intercept subprocess spawning at multiple levels:
 3. **os functions**: Patch os.system, os.popen
 4. **multiprocessing**: Patch Process.start()
 
-Note: The `os.spawn*` and `os.exec*` families are rarely used in modern Python code and are not intercepted in the initial implementation. They can be added if needed based on user feedback.
+Note: The `os.spawn*` and `os.exec*` families were not intercepted in the initial implementation. They are now, together with `os.posix_spawn`, `os.posix_spawnp`, `os.fork` and `os.forkpty` (see "Not Intercepted" below for what remains).
 
 ## Decision
 
@@ -278,7 +278,7 @@ Documentation: See docs/architecture/adr-003-process-isolation.md
 
 ### Trade-offs
 
-1. **Incomplete Coverage**: `os.spawn*` and `os.exec*` families not initially intercepted
+1. **Incomplete Coverage**: code that forks or spawns outside the patched Python-level names is not intercepted (see "Not Intercepted")
 2. **Global Patching**: Subprocess patching affects entire process during test
 3. **Performance Overhead**: Minor overhead from spawn interception (negligible)
 4. **Complexity**: Adds to configuration surface area
