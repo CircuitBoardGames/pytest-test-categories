@@ -624,6 +624,36 @@ class DescribeExternalSystemsImportedBeforeTheTestRuns:
         result.assert_outcomes(passed=1)
         assert 'ExternalSystemsWarning' not in result.stdout.str()
 
+    def it_does_not_fail_a_test_whose_module_objects_break_inspection__control(
+        self,
+        pytester: pytest.Pytester,
+    ) -> None:
+        """Inspection is best-effort: an object the scan cannot examine must not fail the test.
+
+        PASSES ON BASE: the old detector never looked at the test module's objects.
+        """
+        pytester.makepyfile(
+            test_odd="""
+            import pytest
+
+            class Odd:
+                @property
+                def __class__(self):
+                    raise RuntimeError('this object does not say what it is')
+
+            odd = Odd()
+
+            @pytest.mark.medium
+            def test_uses_an_odd_global():
+                assert odd is not None
+            """
+        )
+
+        result = pytester.runpytest('-v', '--test-categories-enforcement=warn', '-W', 'default')
+
+        result.assert_outcomes(passed=1)
+        assert 'PluggyTeardownRaisedWarning' not in result.stdout.str() + result.stderr.str()
+
     def it_does_not_warn_for_non_python_medium_items__control(
         self,
         pytester: pytest.Pytester,

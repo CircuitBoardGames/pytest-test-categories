@@ -524,8 +524,13 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:  # no
         # After test execution, check for external systems imports (medium tests only)
         if external_systems_detector is not None and external_systems_detector.is_active:
             # Collected after the call so fixtures requested via request.getfixturevalue() are included
-            external_systems_detector.current_test_callables = _external_systems_callables(item)
-            detected = external_systems_detector.check_external_systems_detected()
+            # Best-effort inspection: it reads pytest internals and the test module's own objects, and
+            # either can raise. A warning that cannot be computed must not fail the test it is about.
+            try:
+                external_systems_detector.current_test_callables = _external_systems_callables(item)
+                detected = external_systems_detector.check_external_systems_detected()
+            except Exception:  # noqa: BLE001
+                detected = None
             if detected:
                 external_systems_detector.on_external_systems_detected(detected, item.nodeid)
 
