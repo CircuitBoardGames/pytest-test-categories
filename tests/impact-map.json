@@ -1,7 +1,7 @@
 {
  "generated": {
-  "sha": "61907836b57cffc3b2dddb976f8d4b81d4a81cea",
-  "time": "2026-11-22T04:38:27Z"
+  "sha": "ff7aff8fb4ac808864d5ae15fbe2746d7340d18c",
+  "time": "2026-11-29T04:39:51Z"
  },
  "tests": {
   "tests/bdd/step_defs/test_enforcement_steps.py": [
@@ -25,14 +25,14 @@
    "tests/benchmarks/bench_collection.py"
   ],
   "tests/benchmarks/bench_execution.py": [
+   "tests/benchmarks/bench_execution.py"
+  ],
+  "tests/benchmarks/bench_reporting.py": [
    "__init__.py",
    "tests",
    "tests/__init__.py",
    "tests/benchmarks",
    "tests/benchmarks/__init__.py",
-   "tests/benchmarks/bench_execution.py"
-  ],
-  "tests/benchmarks/bench_reporting.py": [
    "tests/benchmarks/bench_reporting.py"
   ],
   "tests/integration/it_adapter_integration.py": [
@@ -54,17 +54,17 @@
   ],
   "tests/integration/it_filesystem_blocker_integration.py": [
    "./",
+   "src/",
+   "tests/integration/it_filesystem_blocker_integration.py"
+  ],
+  "tests/integration/it_filesystem_blocking_hooks.py": [
+   "./",
    "__init__.py",
    "src/",
    "tests",
    "tests/__init__.py",
    "tests/integration",
    "tests/integration/__init__.py",
-   "tests/integration/it_filesystem_blocker_integration.py"
-  ],
-  "tests/integration/it_filesystem_blocking_hooks.py": [
-   "./",
-   "src/",
    "tests/integration/it_filesystem_blocking_hooks.py",
    "tests/plugins"
   ],
@@ -97,16 +97,16 @@
   ],
   "tests/integration/it_pyfakefs_compatibility.py": [
    "./",
-   "__init__.py",
    "src/",
-   "tests",
-   "tests/__init__.py",
-   "tests/integration",
-   "tests/integration/__init__.py",
    "tests/integration/it_pyfakefs_compatibility.py",
    "tests/plugins"
   ],
   "tests/integration/it_service_integration.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
+   "tests/integration",
+   "tests/integration/__init__.py",
    "tests/integration/it_service_integration.py",
    "tests/plugins"
   ],
@@ -186,9 +186,14 @@
    "tests/test_distribution_stats_module.py"
   ],
   "tests/test_distribution_target_options_module.py": [
+   "./",
+   "src/",
+   "tests/plugins",
    "tests/test_distribution_target_options_module.py"
   ],
   "tests/test_distribution_validation_service_module.py": [
+   "./",
+   "src/",
    "tests/test_distribution_validation_service_module.py"
   ],
   "tests/test_enum_properties_feature.py": [
