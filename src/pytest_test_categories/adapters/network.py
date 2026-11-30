@@ -372,7 +372,12 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
             if address is not None:
                 blocker._check_socket_connect(getattr(sock, 'family', None), address)  # noqa: SLF001
 
-            return original(sock, *args, **kwargs)
+            # Bound as attribute access would bind it: a function gets the socket, and an object
+            # that is no descriptor (a MagicMock a fixture put on SSLSocket) is called without it,
+            # as it was before this wrapper stood in front of it.
+            bind = getattr(type(original), '__get__', None)
+            target = original if bind is None else bind(original, sock, type(sock))
+            return target(*args, **kwargs)
 
         return patched_method
 

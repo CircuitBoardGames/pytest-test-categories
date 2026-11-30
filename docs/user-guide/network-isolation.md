@@ -107,7 +107,8 @@ The following network entry points are intercepted:
 - `socket.getaddrinfo`, `gethostbyname`, `gethostbyname_ex`, `getnameinfo`, `gethostbyaddr`, `getfqdn` -
   name resolution. Small tests may call none of them; medium tests may resolve `localhost` or a
   loopback address only. `getfqdn()` with no name (or `''`, `'0.0.0.0'`, `'::'`) names the local
-  host, so a medium test may call it; note that `smtplib.SMTP`, `http.server.HTTPServer` and
+  host, so a medium test may call it (a bytes name is the local host only when empty: `b'0.0.0.0'`
+  is looked up); note that `smtplib.SMTP`, `http.server.HTTPServer`, `wsgiref.simple_server` and
   `email.utils.make_msgid()` call `getfqdn()` themselves
 - `ssl.SSLSocket.connect`, `connect_ex` and `sendto` - a socket wrapped with
   `SSLContext.wrap_socket()` and then connected. `SSLSocket` subclasses the socket class bound when

@@ -392,7 +392,10 @@ class DescribeSocketPatchingNetworkBlocker:
         assert socket.socket is original_socket
 
     def it_restores_the_name_resolvers_on_reset(self) -> None:
-        """Verify reset() puts back the resolvers activate() wrapped, as deactivate() does."""
+        """Verify reset() puts back the resolvers activate() wrapped, as deactivate() does.
+
+        PASSES ON BASE for the four resolvers it wrapped; the two new names were never replaced there.
+        """
         resolver_names = ('getaddrinfo', 'gethostbyname', 'gethostbyname_ex', 'getnameinfo', 'gethostbyaddr', 'getfqdn')
         originals = {name: getattr(socket, name) for name in resolver_names}
         blocker = SocketPatchingNetworkBlocker()
@@ -504,6 +507,22 @@ class DescribeSocketPatchingNetworkBlockerResolvers:
 
         assert exc_info.value.host == '93.184.216.34'
         real_getnameinfo.assert_not_called()
+
+    def it_blocks_getaddrinfo_of_an_external_host_given_by_keyword(self, mocker: MockerFixture) -> None:
+        """Verify getaddrinfo(host=..., port=...) is checked as that host, not as a call that names none.
+
+        PASSES ON BASE: the keyword was read before this change; nothing pinned it.
+        """
+        real_getaddrinfo = mocker.MagicMock(return_value=[])
+
+        with (
+            _blocker_over_stub('getaddrinfo', real_getaddrinfo, TestSize.MEDIUM),
+            pytest.raises(NetworkAccessViolationError) as exc_info,
+        ):
+            socket.getaddrinfo(host='example.com', port=80)
+
+        assert exc_info.value.host == 'example.com'
+        real_getaddrinfo.assert_not_called()
 
     def it_allows_getaddrinfo_with_no_host_for_medium_tests(self, mocker: MockerFixture) -> None:
         """Verify getaddrinfo(None, port), which resolves only local addresses, is not a violation."""
@@ -633,6 +652,31 @@ class DescribeSocketPatchingNetworkBlockerReverseResolvers:
         assert exc_info.value.host == (name.strip() or 'localhost')
         real_gethostbyaddr.assert_not_called()
 
+    def it_blocks_getfqdn_of_an_external_host_given_by_keyword(self, mocker: MockerFixture) -> None:
+        """Verify getfqdn(name=...) is checked as that host, not as the local host the default names."""
+        real_gethostbyaddr = mocker.MagicMock(return_value=LOCAL_HOSTBYADDR)
+
+        with (
+            _blocker_over_stubs({'getfqdn': REAL_GETFQDN, 'gethostbyaddr': real_gethostbyaddr}, TestSize.MEDIUM),
+            pytest.raises(NetworkAccessViolationError) as exc_info,
+        ):
+            socket.getfqdn(name='example.com')
+
+        assert exc_info.value.host == 'example.com'
+        real_gethostbyaddr.assert_not_called()
+
+    def it_checks_lookups_again_after_the_one_inside_getfqdn_raised(self, mocker: MockerFixture) -> None:
+        """Verify an exception inside getfqdn's own gethostbyaddr call does not leave later lookups unchecked."""
+        real_gethostbyaddr = mocker.MagicMock(side_effect=RuntimeError('resolver broke'))
+
+        with _blocker_over_stubs({'getfqdn': REAL_GETFQDN, 'gethostbyaddr': real_gethostbyaddr}, TestSize.MEDIUM):
+            with pytest.raises(RuntimeError, match='resolver broke'):
+                socket.getfqdn('')
+            with pytest.raises(NetworkAccessViolationError):
+                socket.gethostbyaddr('example.com')
+
+        real_gethostbyaddr.assert_called_once()
+
     def it_blocks_getfqdn_of_a_bytes_wildcard_for_medium_tests(self, mocker: MockerFixture) -> None:
         """Verify b'0.0.0.0' is not taken for the local host: getfqdn() compares with str names and looks it up."""
         real_gethostbyaddr = mocker.MagicMock(return_value=LOCAL_HOSTBYADDR)
@@ -667,6 +711,8 @@ class DescribeSocketPatchingNetworkBlockerReverseResolvers:
 
         The real getfqdn then looks up gethostname(), which is not 'localhost', through the wrapped
         gethostbyaddr: that inner call was already checked as the local host, so it is not refused.
+
+        PASSES ON BASE: neither function was wrapped, so nothing was refused.
         """
         real_gethostbyaddr = mocker.MagicMock(return_value=LOCAL_HOSTBYADDR)
 
@@ -1062,6 +1108,9 @@ SSL_CALLS_WITH_DESTINATION = {
     'sendto': lambda sock, address: sock.sendto(b'x', address),
     'sendto_with_flags': lambda sock, address: sock.sendto(b'x', 0, address),
     'sendto_with_addr_keyword': lambda sock, address: sock.sendto(b'x', 0, addr=address),
+    'connect_with_addr_keyword': lambda sock, address: sock.connect(addr=address),
+    'connect_ex_with_addr_keyword': lambda sock, address: sock.connect_ex(addr=address),
+    'sendto_with_flags_or_addr_keyword': lambda sock, address: sock.sendto(b'x', flags_or_addr=address),
 }
 
 
@@ -1117,6 +1166,33 @@ class DescribeSocketPatchingNetworkBlockerSSLSockets:
             SSL_CALLS_WITH_DESTINATION[call_name](sock, address)
 
         assert len(recorder.calls) == 1
+
+    def it_calls_a_mocked_ssl_method_as_it_was_called_before__control(self, mocker: MockerFixture) -> None:
+        """Verify a MagicMock a fixture put on SSLSocket still gets the address alone, not the socket.
+
+        PASSES ON BASE: nothing stood in front of SSLSocket.connect, so the mock was called directly.
+        """
+        address = ('127.0.0.1', 443)
+        real = vars(ssl.SSLSocket)['connect']
+        mocked = mocker.MagicMock()
+        sock = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).wrap_socket(
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM),
+            server_hostname='localhost',
+            do_handshake_on_connect=False,
+        )
+        blocker = SocketPatchingNetworkBlocker()
+        try:
+            setattr(ssl.SSLSocket, 'connect', mocked)  # noqa: B010 - mypy refuses the plain assignment
+            blocker.activate(TestSize.MEDIUM, EnforcementMode.STRICT)
+            try:
+                sock.connect(address)
+            finally:
+                blocker.deactivate()
+        finally:
+            setattr(ssl.SSLSocket, 'connect', real)  # noqa: B010
+            sock.close()
+
+        mocked.assert_called_once_with(address)
 
     def it_restores_the_ssl_socket_methods_on_deactivate_and_reset(self) -> None:
         """Verify deactivate() and reset() put back the SSLSocket methods activate() wrapped."""
