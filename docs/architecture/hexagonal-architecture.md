@@ -266,7 +266,7 @@ Located in `src/pytest_test_categories/adapters/network.py`:
 class SocketPatchingNetworkBlocker(NetworkBlockerPort):
     """Production adapter that patches socket.socket.
 
-    Intercepts socket.connect() calls and blocks based on test size.
+    Intercepts socket.connect(), connect_ex(), sendto() and sendmsg() calls and blocks based on test size.
     """
 
     def activate(self, test_size: TestSize, enforcement_mode: EnforcementMode) -> None:

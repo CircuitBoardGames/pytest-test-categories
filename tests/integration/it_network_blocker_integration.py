@@ -509,6 +509,27 @@ class DescribeSocketPatchingNetworkBlockerDatagramDestinations:
         with pytest.raises(BlockingIOError):
             server.recv(16)
 
+    def it_leaves_sendto_without_an_address_to_the_real_socket(self) -> None:
+        """Verify sendto(data, None) raises the real socket's TypeError, not a violation.
+
+        PASSES ON BASE: sendto() was not wrapped at all. It fails when the wrapper checks a None
+        address, which names no destination.
+        """
+        blocker = SocketPatchingNetworkBlocker()
+        sock = None
+
+        try:
+            blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+            with pytest.raises(TypeError):
+                sock.sendto(b'x', None)  # type: ignore[arg-type]
+
+        finally:
+            blocker.reset()
+            if sock is not None:
+                sock.close()
+
     def it_blocks_udp_sendto_for_small_test(self, udp_localhost_server: tuple[socket.socket, tuple[str, int]]) -> None:
         """Verify a small test cannot send a UDP datagram, even to localhost, in either sendto() form."""
         server, address = udp_localhost_server

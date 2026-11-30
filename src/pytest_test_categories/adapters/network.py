@@ -466,7 +466,9 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
                         and enforcement mode is STRICT.
 
                 """
-                if len(args) in _SENDTO_ADDRESS_ARITIES:
+                # An address of None is not a destination: the real sendto() rejects it with a
+                # TypeError, and the caller must see that, not a violation naming no host.
+                if len(args) in _SENDTO_ADDRESS_ARITIES and args[-1] is not None:
                     blocker._check_socket_connect(getattr(self, 'family', None), args[-1])  # noqa: SLF001
 
                 return super().sendto(data, *args)  # type: ignore[no-any-return]
