@@ -401,6 +401,33 @@ class DescribeSocketPatchingNetworkBlocker:
 
         assert {name: getattr(socket, name) for name in resolver_names} == originals
 
+    def it_leaves_another_blockers_patch_alone_on_reset_after_deactivate(self) -> None:
+        """Verify reset() after deactivate() restores nothing a second time."""
+        first = SocketPatchingNetworkBlocker()
+        second = SocketPatchingNetworkBlocker()
+
+        first.activate(TestSize.SMALL, EnforcementMode.STRICT)
+        first.deactivate()
+        try:
+            second.activate(TestSize.SMALL, EnforcementMode.STRICT)
+            patched = (socket.socket, socket.getaddrinfo)
+
+            first.reset()
+
+            assert (socket.socket, socket.getaddrinfo) == patched
+        finally:
+            second.reset()
+
+    def it_keeps_a_resolver_wrapper_taken_during_activation_working_after_deactivate(self) -> None:
+        """Verify a wrapper a test kept a reference to still resolves once the blocker is gone.
+
+        The wrapper is taken over a stub, so no lookup leaves the process.
+        """
+        with _blocker_over_stub('gethostbyname', lambda host: f'resolved:{host}', TestSize.LARGE):
+            kept = socket.gethostbyname
+
+        assert kept('example.invalid') == 'resolved:example.invalid'
+
 
 @contextmanager
 def _blocker_over_stub(resolver_name: str, stub: object, test_size: TestSize) -> Iterator[None]:

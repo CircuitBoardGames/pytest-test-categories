@@ -100,8 +100,10 @@ The following network entry points are intercepted:
 - `socket.create_connection` - High-level connection helper
 - `socket.socket.sendto` / `sendmsg` with a destination address - a connectionless (for example
   `SOCK_DGRAM`) socket can send to an address without ever calling `connect()`, so that
-  destination gets the same check `connect()` applies (asyncio's `loop.sock_sendto()` and datagram
-  transports send through these methods, so they are checked too)
+  destination gets the same check `connect()` applies. asyncio sends through these methods, so
+  `loop.sock_sendto()` raises the violation too. A datagram transport's `sendto()` is blocked as
+  well and nothing is sent, but asyncio catches the error itself: it logs a fatal write error and
+  closes the transport, and the test body sees no exception
 - `socket.getaddrinfo`, `gethostbyname`, `gethostbyname_ex`, `getnameinfo` - name resolution
 
 ### Address Families

@@ -231,6 +231,11 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
         for resolver_name, resolver_fn in (original_resolvers or {}).items():
             setattr(socket, resolver_name, resolver_fn)
 
+        # Forgotten once restored: a second restore (reset() after deactivate()) would undo a
+        # patch another blocker installed in the meantime.
+        object.__setattr__(self, '_original_socket_class', None)
+        object.__setattr__(self, '_original_resolvers', {})
+
     def _create_patched_resolver(self, name: str) -> Callable[..., Any]:
         """Create a name-resolution wrapper.
 
@@ -242,10 +247,13 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
 
         """
         blocker = self
+        # Bound now, not looked up on each call: a reference to this wrapper that outlives the
+        # blocker (`from socket import getaddrinfo` inside a test) must still resolve after the
+        # saved originals are forgotten.
+        original = object.__getattribute__(self, '_original_resolvers')[name]
 
         def patched_resolver(host: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
             """Check permissions then delegate to the real resolver."""
-            original = object.__getattribute__(blocker, '_original_resolvers')[name]
             # Port 0: a resolution is not a connection, so there is no port to report. The check
             # only distinguishes localhost from everything else, which is a property of the host.
             target_host = _resolver_host(name, host)
@@ -380,11 +388,9 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
         This is safe to call regardless of current state.
 
         """
-        # Restore the original socket class and resolvers, as deactivate() does, then forget them so
-        # a later reset() cannot undo a patch some other blocker installed in the meantime.
+        # Restore the original socket class and resolvers, as deactivate() does. Nothing is restored
+        # when deactivate() already did it.
         self._restore_socket_module()
-        object.__setattr__(self, '_original_socket_class', None)
-        object.__setattr__(self, '_original_resolvers', {})
 
         super().reset()
         self.current_test_size = None
