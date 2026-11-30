@@ -422,6 +422,9 @@ class DescribeSocketPatchingNetworkBlocker:
         """Verify a wrapper a test kept a reference to still resolves once the blocker is gone.
 
         The wrapper is taken over a stub, so no lookup leaves the process.
+
+        PASSES ON BASE: the base never forgot the saved originals on deactivate(). It fails once
+        they are forgotten while the wrapper still looks its original up on each call.
         """
         with _blocker_over_stub('gethostbyname', lambda host: f'resolved:{host}', TestSize.LARGE):
             kept = socket.gethostbyname
