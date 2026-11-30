@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import shutil
 import socket
+import ssl
 import sys
 import tempfile
 import uuid
@@ -610,6 +611,108 @@ class DescribeSocketPatchingNetworkBlockerDatagramDestinations:
 
         assert unix_server.recv(16) == b'u'
         assert udp_server.recv(16) == b'i'
+
+
+@pytest.fixture
+def tcp_localhost_listener() -> Iterator[tuple[socket.socket, tuple[str, int]]]:
+    """Yield a listening, non-blocking TCP socket on 127.0.0.1 and its address."""
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(('127.0.0.1', 0))
+    server.listen()
+    server.settimeout(0)  # non-blocking: accept() with no pending connection raises BlockingIOError
+    try:
+        yield server, server.getsockname()
+    finally:
+        server.close()
+
+
+def _unconnected_ssl_socket() -> ssl.SSLSocket:
+    """Wrap a fresh TCP socket for TLS, as `ctx.wrap_socket(socket.socket())` does, without a handshake."""
+    return ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).wrap_socket(
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM),
+        server_hostname='localhost',
+        do_handshake_on_connect=False,
+    )
+
+
+# connect() and connect_ex() connect; sendto() with MSG_FASTOPEN (TCP Fast Open) connects an
+# unconnected stream socket too.
+SSL_CONNECTS = {
+    'connect': lambda sock, address: sock.connect(address),
+    'connect_ex': lambda sock, address: sock.connect_ex(address),
+    'sendto_fastopen': lambda sock, address: sock.sendto(b'x', socket.MSG_FASTOPEN, address),
+}
+
+# TCP Fast Open is Linux-only: off Linux, socket.MSG_FASTOPEN does not exist, so neither does that
+# connect path, by design. CI runs on Linux (ubuntu-latest), where this never fires.
+requires_fastopen = pytest.mark.skipif(
+    not hasattr(socket, 'MSG_FASTOPEN'),
+    reason='SKIPPED: this platform has no socket.MSG_FASTOPEN (TCP Fast Open is Linux-only)',
+)
+SSL_CONNECT_NAMES = ['connect', 'connect_ex', pytest.param('sendto_fastopen', marks=requires_fastopen)]
+
+
+@pytest.mark.medium
+class DescribeSocketPatchingNetworkBlockerSSLSockets:
+    """Integration tests for a socket wrapped with an SSLContext and then connected (#40).
+
+    ssl.SSLSocket subclasses the socket class bound when ssl was imported, not the patched one, so
+    its connect() reached the OS: a small test connected to a loopback listener with no violation.
+    """
+
+    @pytest.mark.parametrize('call_name', SSL_CONNECT_NAMES)
+    def it_blocks_a_wrapped_socket_connecting_for_small_test(
+        self, tcp_localhost_listener: tuple[socket.socket, tuple[str, int]], call_name: str
+    ) -> None:
+        """Verify a small test cannot connect an SSLSocket, even to localhost, and nothing connects."""
+        server, address = tcp_localhost_listener
+        blocker = SocketPatchingNetworkBlocker()
+        sock = None
+
+        try:
+            blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+            sock = _unconnected_ssl_socket()
+
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                SSL_CONNECTS[call_name](sock, address)
+
+            assert (exc_info.value.host, exc_info.value.port) == address
+
+        finally:
+            blocker.reset()
+            if sock is not None:
+                sock.close()
+
+        with pytest.raises(BlockingIOError):
+            server.accept()
+
+    def it_allows_a_wrapped_socket_connecting_to_localhost_for_medium_test__control(
+        self, tcp_localhost_listener: tuple[socket.socket, tuple[str, int]]
+    ) -> None:
+        """Verify a medium test may still connect an SSLSocket to localhost.
+
+        PASSES ON BASE: SSLSocket.connect() was not checked at all.
+        """
+        server, address = tcp_localhost_listener
+        blocker = SocketPatchingNetworkBlocker()
+        sock = None
+
+        try:
+            blocker.activate(TestSize.MEDIUM, EnforcementMode.STRICT)
+            sock = _unconnected_ssl_socket()
+
+            sock.connect(address)
+
+            assert sock.getpeername() == address
+
+        finally:
+            blocker.reset()
+            if sock is not None:
+                sock.close()
+
+        server.settimeout(1.0)
+        accepted, _ = server.accept()
+        accepted.close()
 
 
 @pytest.mark.large

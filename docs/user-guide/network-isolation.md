@@ -109,6 +109,11 @@ The following network entry points are intercepted:
   loopback address only. `getfqdn()` with no name (or `''`, `'0.0.0.0'`, `'::'`) names the local
   host, so a medium test may call it; note that `smtplib.SMTP`, `http.server.HTTPServer` and
   `email.utils.make_msgid()` call `getfqdn()` themselves
+- `ssl.SSLSocket.connect`, `connect_ex` and `sendto` - a socket wrapped with
+  `SSLContext.wrap_socket()` and then connected. `SSLSocket` subclasses the socket class bound when
+  `ssl` was imported, not the patched one, so these are patched on `SSLSocket` itself. `sendto()` is
+  included because with `MSG_FASTOPEN` (TCP Fast Open, Linux) it connects an unconnected socket;
+  `SSLSocket.sendmsg()` always raises `NotImplementedError`
 
 ### Address Families
 
@@ -135,7 +140,9 @@ address has no port, so none is shown, and the suggested fixes name the size tha
 - Sockets created before the blocker activates, and sockets made through a `socket` class bound
   earlier (`from socket import socket` at import time): these are not instances of the patched
   socket class. `socket.socketpair()` and `socket.fromfd()` are covered, because the standard
-  library builds them from the module's `socket` name.
+  library builds them from the module's `socket` name. `ssl.SSLSocket` is such a class and is
+  covered (see above), but a subclass of it that overrides `connect()`, `connect_ex()` or
+  `sendto()` without calling `super()` is not.
 
 ### Connection Interception
 

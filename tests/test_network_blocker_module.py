@@ -14,6 +14,7 @@ This follows the same pattern as the timer module (TestTimer/FakeTimer/WallTimer
 from __future__ import annotations
 
 import socket
+import ssl
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -985,6 +986,138 @@ class DescribeSocketPatchingNetworkBlockerSendDestinations:
             assert sock.sendmsg(*args) == 1
 
         assert sock.sent == [('sendmsg', args)]
+
+
+class _RecordingSSLMethods:
+    """Stands in for ssl.SSLSocket's connect(), connect_ex() and sendto(), so nothing leaves the process."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
+
+    def stubs(self) -> dict[str, object]:
+        """Return a recording function per method, each with the parameter names of the real one."""
+
+        def connect(_sock: ssl.SSLSocket, addr: object) -> None:
+            self.calls.append(('connect', (addr,), {}))
+
+        def connect_ex(_sock: ssl.SSLSocket, addr: object) -> int:
+            self.calls.append(('connect_ex', (addr,), {}))
+            return 0
+
+        def sendto(_sock: ssl.SSLSocket, data: bytes, flags_or_addr: object, addr: object = None) -> int:
+            self.calls.append(('sendto', (data, flags_or_addr), {'addr': addr}))
+            return len(data)
+
+        return {'connect': connect, 'connect_ex': connect_ex, 'sendto': sendto}
+
+
+@contextmanager
+def _blocker_over_ssl_stubs(test_size: TestSize) -> Iterator[tuple[ssl.SSLSocket, _RecordingSSLMethods]]:
+    """Activate a production blocker over recording ssl.SSLSocket methods, undoing both before returning.
+
+    Yields an unconnected SSLSocket (no handshake, no certificates loaded) and the recorder.
+    Restored by hand, in the test body, for the reason _blocker_over_stub gives.
+    """
+    recorder = _RecordingSSLMethods()
+    reals = {name: vars(ssl.SSLSocket)[name] for name in ('connect', 'connect_ex', 'sendto')}
+    sock = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).wrap_socket(
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM),
+        server_hostname='localhost',
+        do_handshake_on_connect=False,
+    )
+    try:
+        for name, stub in recorder.stubs().items():
+            setattr(ssl.SSLSocket, name, stub)
+        blocker = SocketPatchingNetworkBlocker()
+        blocker.activate(test_size, EnforcementMode.STRICT)
+        try:
+            yield sock, recorder
+        finally:
+            blocker.deactivate()
+    finally:
+        for name, real in reals.items():
+            setattr(ssl.SSLSocket, name, real)
+        sock.close()
+
+
+# Each call names its destination differently: SSLSocket.sendto(data, flags_or_addr, addr=None).
+SSL_CALLS_WITH_DESTINATION = {
+    'connect': lambda sock, address: sock.connect(address),
+    'connect_ex': lambda sock, address: sock.connect_ex(address),
+    'sendto': lambda sock, address: sock.sendto(b'x', address),
+    'sendto_with_flags': lambda sock, address: sock.sendto(b'x', 0, address),
+    'sendto_with_addr_keyword': lambda sock, address: sock.sendto(b'x', 0, addr=address),
+}
+
+
+@pytest.mark.small
+class DescribeSocketPatchingNetworkBlockerSSLSockets:
+    """ssl.SSLSocket's destinations go through the same check as the patched socket's (#40).
+
+    SSLSocket subclasses the socket class bound when ssl was imported, not the patched one, so a
+    wrapped socket's connect(), connect_ex() and sendto() (TCP Fast Open) reached the OS unchecked.
+    """
+
+    @pytest.mark.parametrize('call_name', SSL_CALLS_WITH_DESTINATION)
+    @pytest.mark.parametrize(
+        ('test_size', 'address'),
+        [
+            (TestSize.SMALL, ('127.0.0.1', 443)),
+            (TestSize.SMALL, ('93.184.216.34', 443)),
+            (TestSize.MEDIUM, ('93.184.216.34', 443)),
+            (TestSize.MEDIUM, ('127.evil.attacker.com', 443)),
+        ],
+    )
+    def it_blocks_destinations_the_size_forbids(
+        self, call_name: str, test_size: TestSize, address: tuple[str, int]
+    ) -> None:
+        """Verify an SSLSocket destination is refused before it reaches the real method."""
+        with (
+            _blocker_over_ssl_stubs(test_size) as (sock, recorder),
+            pytest.raises(NetworkAccessViolationError) as exc_info,
+        ):
+            SSL_CALLS_WITH_DESTINATION[call_name](sock, address)
+
+        assert (exc_info.value.host, exc_info.value.port) == address
+        assert recorder.calls == []
+
+    @pytest.mark.parametrize('call_name', SSL_CALLS_WITH_DESTINATION)
+    @pytest.mark.parametrize(
+        ('test_size', 'address'),
+        [
+            (TestSize.MEDIUM, ('127.0.0.1', 443)),
+            (TestSize.MEDIUM, ('localhost', 443)),
+            (TestSize.LARGE, ('93.184.216.34', 443)),
+            (TestSize.XLARGE, ('93.184.216.34', 443)),
+        ],
+    )
+    def it_allows_destinations_the_size_permits__control(
+        self, call_name: str, test_size: TestSize, address: tuple[str, int]
+    ) -> None:
+        """Verify localhost (medium) and any host (large, xlarge) still reach the real method.
+
+        PASSES ON BASE: SSLSocket was never checked, so these reached it too.
+        """
+        with _blocker_over_ssl_stubs(test_size) as (sock, recorder):
+            SSL_CALLS_WITH_DESTINATION[call_name](sock, address)
+
+        assert len(recorder.calls) == 1
+
+    def it_restores_the_ssl_socket_methods_on_deactivate_and_reset(self) -> None:
+        """Verify deactivate() and reset() put back the SSLSocket methods activate() wrapped."""
+        originals = {name: vars(ssl.SSLSocket)[name] for name in ('connect', 'connect_ex', 'sendto')}
+        blocker = SocketPatchingNetworkBlocker()
+
+        blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+        wrapped = {name: vars(ssl.SSLSocket)[name] for name in originals}
+        blocker.deactivate()
+        restored_by_deactivate = {name: vars(ssl.SSLSocket)[name] for name in originals}
+        blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+        blocker.reset()
+
+        assert all(wrapped[name] is not originals[name] for name in originals)
+        assert restored_by_deactivate == originals
+        assert {name: vars(ssl.SSLSocket)[name] for name in originals} == originals
 
 
 @pytest.mark.small

@@ -7,6 +7,7 @@ The SocketPatchingNetworkBlocker follows hexagonal architecture principles:
 - Implements the NetworkBlockerPort interface (port)
 - Patches socket.socket to intercept connection attempts
 - Patches the socket module's name resolvers (getaddrinfo and friends)
+- Patches ssl.SSLSocket's connect(), connect_ex() and sendto(), which do not reach the patched class
 - Raises NetworkAccessViolationError on unauthorized connections
 - Restores original socket behavior on deactivation
 
@@ -36,6 +37,9 @@ Out of scope (not intercepted):
       (`from socket import socket` at import time): they are not instances of the patched class.
       socket.socketpair() and socket.fromfd() are covered: the stdlib builds them from the
       module's `socket` name, which is the patched class while the blocker is active.
+      ssl.SSLSocket is such a class (bound when ssl was imported); it is covered by patching its
+      connect(), connect_ex() and sendto() directly. A subclass of it that overrides one of these
+      without calling super() is not.
 
 See Also:
     - NetworkBlockerPort: The abstract interface in ports/network.py
@@ -47,6 +51,7 @@ See Also:
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import socket
 import threading
@@ -57,6 +62,11 @@ from typing import (
 )
 
 from pydantic import Field
+
+try:
+    import ssl
+except ImportError:  # pragma: no cover - only a Python built without OpenSSL lacks ssl
+    ssl = None  # type: ignore[assignment]
 
 from pytest_test_categories.exceptions import (
     UNIX_SOCKET_LABEL_PREFIX,
@@ -90,6 +100,33 @@ _GETFQDN_LOCAL_HOST_NAMES = frozenset({'', '0.0.0.0', '::'})  # noqa: S104 - com
 
 # Marks a resolver call that passed no host and has no default; the real resolver raises TypeError.
 _NO_HOST = object()
+
+
+def _ssl_connect_destination(args: tuple[Any, ...], kwargs: dict[str, Any]) -> object:
+    """Return the address of an SSLSocket.connect(addr) or connect_ex(addr) call, or None."""
+    return args[0] if args else kwargs.get('addr')
+
+
+def _ssl_sendto_destination(args: tuple[Any, ...], kwargs: dict[str, Any]) -> object:
+    """Return the address of an SSLSocket.sendto(data, flags_or_addr, addr=None) call, or None.
+
+    As in SSLSocket.sendto itself: with no addr, flags_or_addr is the address.
+    """
+    addr = args[2] if len(args) > 2 else kwargs.get('addr')  # noqa: PLR2004 - (data, flags_or_addr, addr)
+    if addr is not None:
+        return addr
+    return args[1] if len(args) > 1 else kwargs.get('flags_or_addr')
+
+
+# ssl.SSLSocket subclasses the socket class bound when ssl was imported, not the patched one, and
+# its connect()/connect_ex() (through _real_connect) and sendto() call that class's methods with
+# super(): none of them reach the patched socket class. sendto() connects too, on an unconnected
+# SSLSocket, with MSG_FASTOPEN (TCP Fast Open). sendmsg() is absent: SSLSocket.sendmsg always raises.
+_SSL_SOCKET_DESTINATIONS: dict[str, Callable[[tuple[Any, ...], dict[str, Any]], object]] = {
+    'connect': _ssl_connect_destination,
+    'connect_ex': _ssl_connect_destination,
+    'sendto': _ssl_sendto_destination,
+}
 
 # Families whose connect() address is a (host, port, ...) tuple naming an IP endpoint.
 _IP_FAMILIES = frozenset({socket.AF_INET, socket.AF_INET6})
@@ -236,6 +273,7 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
         object.__setattr__(self, '_original_socket_class', None)
         object.__setattr__(self, '_original_resolvers', {})
         object.__setattr__(self, '_resolving', threading.local())
+        object.__setattr__(self, '_original_ssl_socket_methods', {})
 
     def _do_activate(self, test_size: TestSize, enforcement_mode: EnforcementMode) -> None:
         """Install socket wrapper to intercept connection attempts.
@@ -270,6 +308,20 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
         for resolver_name in object.__getattribute__(self, '_original_resolvers'):
             setattr(socket, resolver_name, self._create_patched_resolver(resolver_name))
 
+        # TLS DOES NOT GO THROUGH THE PATCHED CLASS EITHER: see _SSL_SOCKET_DESTINATIONS.
+        ssl_socket_class = getattr(ssl, 'SSLSocket', None)
+        object.__setattr__(
+            self,
+            '_original_ssl_socket_methods',
+            {
+                name: vars(ssl_socket_class)[name]
+                for name in _SSL_SOCKET_DESTINATIONS
+                if ssl_socket_class is not None and name in vars(ssl_socket_class)
+            },
+        )
+        for method_name, method in object.__getattribute__(self, '_original_ssl_socket_methods').items():
+            setattr(ssl_socket_class, method_name, self._create_patched_ssl_socket_method(method_name, method))
+
     def _do_deactivate(self) -> None:
         """Restore the original socket.socket class and name resolvers saved during activation."""
         self._restore_socket_module()
@@ -284,10 +336,42 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
         for resolver_name, resolver_fn in (original_resolvers or {}).items():
             setattr(socket, resolver_name, resolver_fn)
 
+        original_ssl_socket_methods = object.__getattribute__(self, '_original_ssl_socket_methods')
+        for method_name, method in (original_ssl_socket_methods or {}).items():
+            setattr(ssl.SSLSocket, method_name, method)
+
         # Forgotten once restored: a second restore (reset() after deactivate()) would undo a
         # patch another blocker installed in the meantime.
         object.__setattr__(self, '_original_socket_class', None)
         object.__setattr__(self, '_original_resolvers', {})
+        object.__setattr__(self, '_original_ssl_socket_methods', {})
+
+    def _create_patched_ssl_socket_method(self, name: str, original: Callable[..., Any]) -> Callable[..., Any]:
+        """Create an ssl.SSLSocket method wrapper that checks the destination it names.
+
+        Args:
+            name: The SSLSocket method being wrapped: connect, connect_ex or sendto.
+            original: The method being replaced, bound now for the reason resolvers bind theirs.
+
+        Returns:
+            A wrapper that applies the connect() check to the destination, then delegates.
+
+        """
+        blocker = self
+        find_destination = _SSL_SOCKET_DESTINATIONS[name]
+
+        @functools.wraps(original)
+        def patched_method(sock: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            """Check the destination, if the call names one, then delegate to the real method."""
+            # None is not a destination: the real method rejects it (TypeError), or sendto()
+            # sends to the connected peer, which connect() checked.
+            address = find_destination(args, kwargs)
+            if address is not None:
+                blocker._check_socket_connect(getattr(sock, 'family', None), address)  # noqa: SLF001
+
+            return original(sock, *args, **kwargs)
+
+        return patched_method
 
     def _create_patched_resolver(self, name: str) -> Callable[..., Any]:
         """Create a name-resolution wrapper.
