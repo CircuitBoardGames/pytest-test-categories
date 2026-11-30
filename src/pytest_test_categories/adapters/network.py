@@ -200,7 +200,8 @@ def _resolver_host(resolver_name: str, first_arg: object) -> str:
     - getaddrinfo(None, port) names no host at all. It returns the loopback addresses (or the
       wildcard ones, with AI_PASSIVE) without any lookup, so it is resolution of localhost.
     - getfqdn(name) strips the name, and replaces '', '0.0.0.0' and '::' with the local host's
-      own name (gethostname()), so those name the local host.
+      own name (gethostname()), so those name the local host. Of a bytes name only the empty
+      one does: getfqdn() compares with the str names.
     - Every resolver accepts a bytes host, whose str() would be "b'localhost'".
 
     Args:
@@ -219,13 +220,15 @@ def _resolver_host(resolver_name: str, first_arg: object) -> str:
     if host is None:
         return 'localhost'
 
+    if resolver_name == 'getfqdn' and isinstance(host, (str, bytes, bytearray)):
+        # Before decoding, as getfqdn() itself decides: an empty name of either type is the local
+        # host, but it compares with the str names only, so b'0.0.0.0' is looked up as given.
+        host = host.strip()
+        if not host or (isinstance(host, str) and host in _GETFQDN_LOCAL_HOST_NAMES):
+            return 'localhost'
+
     if isinstance(host, (bytes, bytearray)):
         host = bytes(host).decode('ascii', errors='replace')
-
-    if resolver_name == 'getfqdn' and isinstance(host, str):
-        host = host.strip()
-        if host in _GETFQDN_LOCAL_HOST_NAMES:
-            return 'localhost'
 
     return str(host)
 

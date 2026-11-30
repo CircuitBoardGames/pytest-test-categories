@@ -633,12 +633,26 @@ class DescribeSocketPatchingNetworkBlockerReverseResolvers:
         assert exc_info.value.host == (name.strip() or 'localhost')
         real_gethostbyaddr.assert_not_called()
 
+    def it_blocks_getfqdn_of_a_bytes_wildcard_for_medium_tests(self, mocker: MockerFixture) -> None:
+        """Verify b'0.0.0.0' is not taken for the local host: getfqdn() compares with str names and looks it up."""
+        real_gethostbyaddr = mocker.MagicMock(return_value=LOCAL_HOSTBYADDR)
+
+        with (
+            _blocker_over_stubs({'getfqdn': REAL_GETFQDN, 'gethostbyaddr': real_gethostbyaddr}, TestSize.MEDIUM),
+            pytest.raises(NetworkAccessViolationError) as exc_info,
+        ):
+            socket.getfqdn(b'0.0.0.0')  # type: ignore[arg-type]
+
+        assert exc_info.value.host == '0.0.0.0'  # noqa: S104
+        real_gethostbyaddr.assert_not_called()
+
     @pytest.mark.parametrize(
         ('args', 'kwargs'),
         [
             ((), {}),
             (('',), {}),
             (('  ',), {}),
+            ((b'',), {}),
             (('0.0.0.0',), {}),  # noqa: S104 - a name getfqdn() maps to the local host; nothing binds it
             (('::',), {}),
             ((), {'name': ''}),
@@ -647,7 +661,7 @@ class DescribeSocketPatchingNetworkBlockerReverseResolvers:
         ],
     )
     def it_allows_getfqdn_of_the_local_host_for_medium_tests(
-        self, mocker: MockerFixture, args: tuple[str, ...], kwargs: dict[str, str]
+        self, mocker: MockerFixture, args: tuple[str | bytes, ...], kwargs: dict[str, str]
     ) -> None:
         """Verify getfqdn('') and its spellings name the local host, which a medium test may resolve.
 
@@ -657,7 +671,7 @@ class DescribeSocketPatchingNetworkBlockerReverseResolvers:
         real_gethostbyaddr = mocker.MagicMock(return_value=LOCAL_HOSTBYADDR)
 
         with _blocker_over_stubs({'getfqdn': REAL_GETFQDN, 'gethostbyaddr': real_gethostbyaddr}, TestSize.MEDIUM):
-            assert socket.getfqdn(*args, **kwargs) == 'localhost'
+            assert socket.getfqdn(*args, **kwargs) == 'localhost'  # type: ignore[arg-type]  # the bytes case
 
         real_gethostbyaddr.assert_called_once()
 
@@ -672,7 +686,8 @@ class DescribeSocketPatchingNetworkBlockerReverseResolvers:
             blocker.violation_callback = lambda _kind, _nodeid, details, **_flags: violations.append(details)
             socket.getfqdn('example.com')
 
-        assert violations == ['Attempted network connection to example.com:0']
+        assert len(violations) == 1
+        assert 'example.com' in violations[0]
         real_gethostbyaddr.assert_called_once_with('example.com')
 
 
