@@ -391,8 +391,8 @@ class DescribeSocketPatchingNetworkBlocker:
         assert socket.socket is original_socket
 
     def it_restores_the_name_resolvers_on_reset(self) -> None:
-        """Verify reset() puts back the four resolvers activate() wrapped, as deactivate() does."""
-        resolver_names = ('getaddrinfo', 'gethostbyname', 'gethostbyname_ex', 'getnameinfo')
+        """Verify reset() puts back the resolvers activate() wrapped, as deactivate() does."""
+        resolver_names = ('getaddrinfo', 'gethostbyname', 'gethostbyname_ex', 'getnameinfo', 'gethostbyaddr', 'getfqdn')
         originals = {name: getattr(socket, name) for name in resolver_names}
         blocker = SocketPatchingNetworkBlocker()
 
@@ -433,25 +433,38 @@ class DescribeSocketPatchingNetworkBlocker:
 
 
 @contextmanager
-def _blocker_over_stub(resolver_name: str, stub: object, test_size: TestSize) -> Iterator[None]:
-    """Activate a production blocker over a stubbed resolver, undoing both before returning.
+def _blocker_over_stubs(
+    stubs: dict[str, object],
+    test_size: TestSize,
+    enforcement_mode: EnforcementMode = EnforcementMode.STRICT,
+) -> Iterator[SocketPatchingNetworkBlocker]:
+    """Activate a production blocker over stubbed socket module attributes, undoing both before returning.
 
-    The stub goes in BEFORE activation, so the blocker wraps it and no lookup leaves the process.
+    The stubs go in BEFORE activation, so the blocker wraps them and no lookup leaves the process.
     Both are undone here, in the test body, and not at fixture teardown: the plugin's own blocker
     for this test deactivates when the call phase ends, and undoing anything after that would
     reinstall its wrappers on the socket module for every later test.
     """
-    real_resolver = getattr(socket, resolver_name)
-    setattr(socket, resolver_name, stub)
+    reals = {name: getattr(socket, name) for name in stubs}
+    for name, stub in stubs.items():
+        setattr(socket, name, stub)
     try:
         blocker = SocketPatchingNetworkBlocker()
-        blocker.activate(test_size, EnforcementMode.STRICT)
+        blocker.activate(test_size, enforcement_mode)
         try:
-            yield
+            yield blocker
         finally:
             blocker.deactivate()
     finally:
-        setattr(socket, resolver_name, real_resolver)
+        for name, real in reals.items():
+            setattr(socket, name, real)
+
+
+@contextmanager
+def _blocker_over_stub(resolver_name: str, stub: object, test_size: TestSize) -> Iterator[None]:
+    """Activate a production blocker over one stubbed resolver: see _blocker_over_stubs."""
+    with _blocker_over_stubs({resolver_name: stub}, test_size):
+        yield
 
 
 @pytest.mark.small
@@ -536,6 +549,130 @@ class DescribeSocketPatchingNetworkBlockerResolvers:
             getattr(socket, resolver_name)(first_arg, 0)
 
         real_resolver.assert_not_called()
+
+
+# The real socket.getfqdn, taken at import (collection), before any blocker wraps it. It resolves
+# through the socket module's gethostbyaddr, which the tests below stub, so nothing leaves the process.
+REAL_GETFQDN = socket.getfqdn
+
+# What a stubbed gethostbyaddr answers for any name: the local host, with no dotted alias.
+LOCAL_HOSTBYADDR = ('localhost', [], ['127.0.0.1'])
+
+
+@pytest.mark.small
+class DescribeSocketPatchingNetworkBlockerReverseResolvers:
+    """gethostbyaddr() and getfqdn() resolve through DNS too, so they get the same host check (#29).
+
+    They were not among the wrapped resolvers, so a small or medium test could look up a
+    non-loopback host through either without the blocker seeing it.
+    """
+
+    @pytest.mark.parametrize(
+        ('test_size', 'host'),
+        [
+            (TestSize.SMALL, '127.0.0.1'),
+            (TestSize.SMALL, '93.184.216.34'),
+            (TestSize.MEDIUM, '93.184.216.34'),
+            (TestSize.MEDIUM, 'example.com'),
+            (TestSize.MEDIUM, '127.evil.attacker.com'),
+        ],
+    )
+    def it_blocks_gethostbyaddr_on_hosts_the_size_forbids(
+        self, mocker: MockerFixture, test_size: TestSize, host: str
+    ) -> None:
+        """Verify gethostbyaddr is refused before the lookup, naming the host it was given."""
+        real_gethostbyaddr = mocker.MagicMock(return_value=LOCAL_HOSTBYADDR)
+
+        with (
+            _blocker_over_stub('gethostbyaddr', real_gethostbyaddr, test_size),
+            pytest.raises(NetworkAccessViolationError) as exc_info,
+        ):
+            socket.gethostbyaddr(host)
+
+        assert exc_info.value.host == host
+        real_gethostbyaddr.assert_not_called()
+
+    @pytest.mark.parametrize('host', ['127.0.0.1', '::1', 'localhost', b'127.0.0.1'])
+    def it_allows_gethostbyaddr_on_localhost_for_medium_tests__control(
+        self, mocker: MockerFixture, host: str | bytes
+    ) -> None:
+        """Verify a medium test may still look up a loopback address or localhost.
+
+        PASSES ON BASE: gethostbyaddr was not wrapped, so nothing was refused.
+        """
+        real_gethostbyaddr = mocker.MagicMock(return_value=LOCAL_HOSTBYADDR)
+
+        with _blocker_over_stub('gethostbyaddr', real_gethostbyaddr, TestSize.MEDIUM):
+            assert socket.gethostbyaddr(host) == LOCAL_HOSTBYADDR
+
+        real_gethostbyaddr.assert_called_once_with(host)
+
+    @pytest.mark.parametrize(
+        ('test_size', 'name'),
+        [
+            (TestSize.SMALL, ''),
+            (TestSize.SMALL, 'localhost'),
+            (TestSize.MEDIUM, 'example.com'),
+            (TestSize.MEDIUM, ' example.com '),
+            (TestSize.MEDIUM, '93.184.216.34'),
+        ],
+    )
+    def it_blocks_getfqdn_on_hosts_the_size_forbids(
+        self, mocker: MockerFixture, test_size: TestSize, name: str
+    ) -> None:
+        """Verify getfqdn is refused before it reaches gethostbyaddr, naming the stripped host."""
+        real_gethostbyaddr = mocker.MagicMock(return_value=LOCAL_HOSTBYADDR)
+
+        with (
+            _blocker_over_stubs({'getfqdn': REAL_GETFQDN, 'gethostbyaddr': real_gethostbyaddr}, test_size),
+            pytest.raises(NetworkAccessViolationError) as exc_info,
+        ):
+            socket.getfqdn(name)
+
+        assert exc_info.value.host == (name.strip() or 'localhost')
+        real_gethostbyaddr.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ('args', 'kwargs'),
+        [
+            ((), {}),
+            (('',), {}),
+            (('  ',), {}),
+            (('0.0.0.0',), {}),  # noqa: S104 - a name getfqdn() maps to the local host; nothing binds it
+            (('::',), {}),
+            ((), {'name': ''}),
+            (('localhost',), {}),
+            ((), {'name': '127.0.0.1'}),
+        ],
+    )
+    def it_allows_getfqdn_of_the_local_host_for_medium_tests(
+        self, mocker: MockerFixture, args: tuple[str, ...], kwargs: dict[str, str]
+    ) -> None:
+        """Verify getfqdn('') and its spellings name the local host, which a medium test may resolve.
+
+        The real getfqdn then looks up gethostname(), which is not 'localhost', through the wrapped
+        gethostbyaddr: that inner call was already checked as the local host, so it is not refused.
+        """
+        real_gethostbyaddr = mocker.MagicMock(return_value=LOCAL_HOSTBYADDR)
+
+        with _blocker_over_stubs({'getfqdn': REAL_GETFQDN, 'gethostbyaddr': real_gethostbyaddr}, TestSize.MEDIUM):
+            assert socket.getfqdn(*args, **kwargs) == 'localhost'
+
+        real_gethostbyaddr.assert_called_once()
+
+    def it_records_a_warn_mode_getfqdn_of_an_external_host_once(self, mocker: MockerFixture) -> None:
+        """Verify the gethostbyaddr call inside getfqdn does not report the same lookup again."""
+        real_gethostbyaddr = mocker.MagicMock(return_value=LOCAL_HOSTBYADDR)
+        violations: list[str] = []
+
+        with _blocker_over_stubs(
+            {'getfqdn': REAL_GETFQDN, 'gethostbyaddr': real_gethostbyaddr}, TestSize.MEDIUM, EnforcementMode.WARN
+        ) as blocker:
+            blocker.violation_callback = lambda _kind, _nodeid, details, **_flags: violations.append(details)
+            socket.getfqdn('example.com')
+
+        assert violations == ['Attempted network connection to example.com:0']
+        real_gethostbyaddr.assert_called_once_with('example.com')
 
 
 @pytest.mark.small

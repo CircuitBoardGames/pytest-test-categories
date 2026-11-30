@@ -46,9 +46,15 @@ See Also:
 
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
-from typing import Any, Callable
+import threading
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+)
 
 from pydantic import Field
 
@@ -64,10 +70,26 @@ from pytest_test_categories.ports.network import (
 )
 from pytest_test_categories.types import TestSize
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 
 # Name resolution entry points on the socket module. None of these construct a socket.socket, so
-# none were reached by patching that class.
-_RESOLVER_NAMES = ('getaddrinfo', 'gethostbyname', 'gethostbyname_ex', 'getnameinfo')
+# none were reached by patching that class. gethostbyaddr() looks an address or name up (a reverse
+# lookup for an address), and getfqdn() resolves through gethostbyaddr().
+_RESOLVER_NAMES = ('getaddrinfo', 'gethostbyname', 'gethostbyname_ex', 'getnameinfo', 'gethostbyaddr', 'getfqdn')
+
+# The keyword a resolver accepts its host under. The C resolvers take it positionally only.
+_RESOLVER_HOST_KEYWORDS = {'getaddrinfo': 'host', 'getfqdn': 'name'}
+
+# The host a resolver uses when the caller passes none: getfqdn() means getfqdn('').
+_RESOLVER_HOST_DEFAULTS = {'getfqdn': ''}
+
+# getfqdn() replaces these names (after strip()) with gethostname(): each names the local host.
+_GETFQDN_LOCAL_HOST_NAMES = frozenset({'', '0.0.0.0', '::'})  # noqa: S104 - compared, never bound
+
+# Marks a resolver call that passed no host and has no default; the real resolver raises TypeError.
+_NO_HOST = object()
 
 # Families whose connect() address is a (host, port, ...) tuple naming an IP endpoint.
 _IP_FAMILIES = frozenset({socket.AF_INET, socket.AF_INET6})
@@ -108,6 +130,29 @@ def _describe_non_ip_address(family: int | None, address: object) -> str:
     return f'{family_name}:{address!r}'
 
 
+def _resolver_host_argument(resolver_name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> object:
+    """Return the host argument of a resolver call, however it was passed.
+
+    Args:
+        resolver_name: The socket module resolver being called.
+        args: The positional arguments of the call.
+        kwargs: The keyword arguments of the call.
+
+    Returns:
+        The first positional argument, else the host keyword the resolver accepts, else the
+        resolver's default host, else _NO_HOST.
+
+    """
+    if args:
+        return args[0]
+
+    keyword = _RESOLVER_HOST_KEYWORDS.get(resolver_name)
+    if keyword is not None and keyword in kwargs:
+        return kwargs[keyword]
+
+    return _RESOLVER_HOST_DEFAULTS.get(resolver_name, _NO_HOST)
+
+
 def _resolver_host(resolver_name: str, first_arg: object) -> str:
     """Return the host a resolver call is about, as the string is_localhost() checks.
 
@@ -117,6 +162,8 @@ def _resolver_host(resolver_name: str, first_arg: object) -> str:
       CPython resolves that element with AI_NUMERICHOST, so it is always an address.
     - getaddrinfo(None, port) names no host at all. It returns the loopback addresses (or the
       wildcard ones, with AI_PASSIVE) without any lookup, so it is resolution of localhost.
+    - getfqdn(name) strips the name, and replaces '', '0.0.0.0' and '::' with the local host's
+      own name (gethostname()), so those name the local host.
     - Every resolver accepts a bytes host, whose str() would be "b'localhost'".
 
     Args:
@@ -136,7 +183,12 @@ def _resolver_host(resolver_name: str, first_arg: object) -> str:
         return 'localhost'
 
     if isinstance(host, (bytes, bytearray)):
-        return bytes(host).decode('ascii', errors='replace')
+        host = bytes(host).decode('ascii', errors='replace')
+
+    if resolver_name == 'getfqdn' and isinstance(host, str):
+        host = host.strip()
+        if host in _GETFQDN_LOCAL_HOST_NAMES:
+            return 'localhost'
 
     return str(host)
 
@@ -183,6 +235,7 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
         # This ensures we can always restore it even if patched multiple times
         object.__setattr__(self, '_original_socket_class', None)
         object.__setattr__(self, '_original_resolvers', {})
+        object.__setattr__(self, '_resolving', threading.local())
 
     def _do_activate(self, test_size: TestSize, enforcement_mode: EnforcementMode) -> None:
         """Install socket wrapper to intercept connection attempts.
@@ -252,17 +305,46 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
         # saved originals are forgotten.
         original = object.__getattribute__(self, '_original_resolvers')[name]
 
-        def patched_resolver(host: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        def patched_resolver(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
             """Check permissions then delegate to the real resolver."""
+            host = _resolver_host_argument(name, args, kwargs)
+            # No host to check (the real resolver raises TypeError), or a resolver this blocker
+            # already checked is calling this one: getfqdn('') checked the local host, then looks
+            # up gethostname() through the module's gethostbyaddr.
+            if host is _NO_HOST or blocker._is_resolving():  # noqa: SLF001
+                return original(*args, **kwargs)
+
             # Port 0: a resolution is not a connection, so there is no port to report. The check
             # only distinguishes localhost from everything else, which is a property of the host.
             target_host = _resolver_host(name, host)
             if not blocker._do_check_connection_allowed(target_host, 0):  # noqa: SLF001
                 blocker._do_on_violation(target_host, 0, blocker.current_test_nodeid)  # noqa: SLF001
 
-            return original(host, *args, **kwargs)
+            with blocker._resolution_checked():  # noqa: SLF001
+                return original(*args, **kwargs)
 
         return patched_resolver
+
+    @contextlib.contextmanager
+    def _resolution_checked(self) -> Iterator[None]:
+        """Mark this thread as inside a resolver call this blocker has already checked.
+
+        getfqdn() resolves through the socket module's gethostbyaddr(), which is wrapped too.
+        Without this, getfqdn('') in a medium test would be refused for the local host's own name,
+        which is not 'localhost', and a WARN-mode getfqdn() of an external host would be recorded
+        twice. Thread-local, so a lookup in another thread is still checked; per blocker, so nested
+        blockers each check once.
+        """
+        resolving = object.__getattribute__(self, '_resolving')
+        resolving.depth = getattr(resolving, 'depth', 0) + 1
+        try:
+            yield
+        finally:
+            resolving.depth -= 1
+
+    def _is_resolving(self) -> bool:
+        """Return True when this thread is inside a resolver call this blocker already checked."""
+        return getattr(object.__getattribute__(self, '_resolving'), 'depth', 0) > 0
 
     def _do_check_connection_allowed(self, host: str, port: int) -> bool:  # noqa: ARG002
         """Check if connection to host:port is allowed by test size rules.

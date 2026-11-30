@@ -104,7 +104,11 @@ The following network entry points are intercepted:
   `loop.sock_sendto()` raises the violation too. A datagram transport's `sendto()` is blocked as
   well and nothing is sent, but asyncio catches the error itself: it logs a fatal write error and
   closes the transport, and the test body sees no exception
-- `socket.getaddrinfo`, `gethostbyname`, `gethostbyname_ex`, `getnameinfo` - name resolution
+- `socket.getaddrinfo`, `gethostbyname`, `gethostbyname_ex`, `getnameinfo`, `gethostbyaddr`, `getfqdn` -
+  name resolution. Small tests may call none of them; medium tests may resolve `localhost` or a
+  loopback address only. `getfqdn()` with no name (or `''`, `'0.0.0.0'`, `'::'`) names the local
+  host, so a medium test may call it; note that `smtplib.SMTP`, `http.server.HTTPServer` and
+  `email.utils.make_msgid()` call `getfqdn()` themselves
 
 ### Address Families
 
