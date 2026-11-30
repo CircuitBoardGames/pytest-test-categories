@@ -190,6 +190,47 @@ class DescribeNetworkAccessViolationError:
         assert 'localhost' in message.lower()
         assert '@pytest.mark.large' in message
 
+    def it_reports_a_unix_socket_without_a_port(self) -> None:
+        """Verify a unix socket path, which has no port, is not shown with one appended."""
+        exc = NetworkAccessViolationError(
+            test_size=TestSize.SMALL,
+            test_nodeid='tests/test_api.py::test_fetch',
+            host='unix:/var/run/docker.sock',
+            port=None,
+        )
+
+        assert exc.what_happened == 'Attempted network connection to unix:/var/run/docker.sock'
+
+    def it_gives_unix_socket_remediation_for_small_tests(self) -> None:
+        """Verify a unix socket violation suggests a fake and medium, not HTTP mocks or localhost."""
+        exc = NetworkAccessViolationError(
+            test_size=TestSize.SMALL,
+            test_nodeid='tests/test_api.py::test_fetch',
+            host='unix:/var/run/docker.sock',
+            port=None,
+        )
+
+        remediation = ' '.join(exc.remediation)
+
+        assert 'responses' not in remediation
+        assert 'localhost' not in remediation
+        assert '@pytest.mark.medium' in remediation
+
+    def it_gives_other_family_remediation_for_medium_tests(self) -> None:
+        """Verify a non-IP, non-unix violation points at large, the only size that may use it."""
+        exc = NetworkAccessViolationError(
+            test_size=TestSize.MEDIUM,
+            test_nodeid='tests/test_api.py::test_fetch',
+            host='AF_NETLINK:(0, 0)',
+            port=None,
+        )
+
+        remediation = ' '.join(exc.remediation)
+
+        assert exc.what_happened == 'Attempted network connection to AF_NETLINK:(0, 0)'
+        assert 'localhost' not in remediation
+        assert '@pytest.mark.large' in remediation
+
     def it_includes_documentation_link(self) -> None:
         """Verify exception message includes documentation link."""
         exc = NetworkAccessViolationError(
@@ -495,6 +536,32 @@ class DescribeRemediationEdgeCases:
         )
 
         # Large tests have full network access, so remediation is empty
+        assert exc.remediation == []
+
+    def it_returns_empty_remediation_for_a_medium_unix_socket(self) -> None:
+        """Verify medium tests, which may use unix sockets, are not told to stop using localhost."""
+        exc = NetworkAccessViolationError(
+            test_size=TestSize.MEDIUM,
+            test_nodeid='tests/test_api.py::test_fetch',
+            host='unix:/var/run/docker.sock',
+            port=None,
+        )
+
+        assert exc.remediation == []
+
+    @pytest.mark.parametrize('host', ['unix:/var/run/docker.sock', 'AF_NETLINK:(0, 0)'])
+    def it_returns_empty_remediation_for_large_portless_addresses__control(self, host: str) -> None:
+        """Verify large tests, which may use any address family, get no remediation.
+
+        PASSES ON BASE: large network violations had no remediation before either.
+        """
+        exc = NetworkAccessViolationError(
+            test_size=TestSize.LARGE,
+            test_nodeid='tests/test_api.py::test_fetch',
+            host=host,
+            port=None,
+        )
+
         assert exc.remediation == []
 
     def it_returns_empty_remediation_for_large_filesystem_violations(self) -> None:

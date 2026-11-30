@@ -98,10 +98,17 @@ The following network entry points are intercepted:
 - `socket.socket.connect` - TCP connection establishment
 - `socket.socket.connect_ex` - Non-blocking connection
 - `socket.create_connection` - High-level connection helper
+- `socket.socket.sendto` / `sendmsg` with a destination address - a connectionless (for example
+  `SOCK_DGRAM`) socket can send to an address without ever calling `connect()`, so that
+  destination gets the same check `connect()` applies (asyncio's `loop.sock_sendto()` and datagram
+  transports send through these methods, so they are checked too)
+- `socket.getaddrinfo`, `gethostbyname`, `gethostbyname_ex`, `getnameinfo` - name resolution
 
 ### Address Families
 
-`connect()` and `connect_ex()` are checked for every address family, not only `(host, port)` tuples:
+Every destination a socket names (the address passed to `connect()` and `connect_ex()`, and the
+destination passed to `sendto()` and `sendmsg()`) is checked for every address family, not only
+`(host, port)` tuples:
 
 | Address | Small | Medium | Large/XLarge |
 |---------|-------|--------|--------------|
@@ -111,13 +118,14 @@ The following network entry points are intercepted:
 
 A unix-domain socket never leaves the machine, so a medium test may use one (a local database or
 Docker daemon socket, for example). A small test may not: `socket.connect('/var/run/docker.sock')`
-is reported as a violation against `unix:/var/run/docker.sock`.
+is reported as a violation against `unix:/var/run/docker.sock`, and
+`socket.socket(AF_UNIX, SOCK_DGRAM).sendto(b'x', '/dev/log')` against `unix:/dev/log`. A non-IP
+address has no port, so none is shown, and the suggested fixes name the size that may use it.
 
 ### Not Intercepted
 
-- `socket.socket.sendto` / `sendmsg` with a destination address: a connectionless (for example
-  `SOCK_DGRAM`) socket can send without ever calling `connect()`, and this is not checked for any
-  address family.
+- `send()`, `sendall()`, `sendfile()`, and `sendmsg()` without a destination address: these can
+  only reach the peer an earlier `connect()` named, and that `connect()` was checked.
 - Sockets created before the blocker activates, and sockets made through a `socket` class bound
   earlier (`from socket import socket` at import time): these are not instances of the patched
   socket class. `socket.socketpair()` and `socket.fromfd()` are covered, because the standard
@@ -127,7 +135,7 @@ is reported as a violation against `unix:/var/run/docker.sock`.
 
 When a test attempts to connect:
 
-1. The blocker intercepts the `connect()` call
+1. The blocker intercepts the `connect()` call, or the `sendto()`/`sendmsg()` call that names a destination
 2. It extracts the target host and port (or, for a non-IP address, the socket path or address)
 3. It checks if the connection is allowed based on test size and address family
 4. For violations, it either raises an exception (STRICT) or warns (WARN)

@@ -14,11 +14,13 @@ Example:
     >>> blocker = SocketPatchingNetworkBlocker()
     >>> try:
     ...     blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
-    ...     # Any socket.connect()/connect_ex() call will now be intercepted
+    ...     # Any connect()/connect_ex(), or sendto()/sendmsg() with a destination, is now checked
     ... finally:
     ...     blocker.deactivate()  # Restore original socket behavior
 
-Address families covered by connect()/connect_ex():
+Destinations checked: the address passed to connect() and connect_ex(), and the destination address
+passed to sendto() and sendmsg(), which a connectionless (e.g. SOCK_DGRAM) socket can use to send
+without ever calling connect(). All four go through one check, with the same rules per family:
     - AF_INET / AF_INET6 with a (host, port, ...) tuple: checked by host. SMALL blocks all,
       MEDIUM allows localhost only, LARGE/XLARGE allow all.
     - AF_UNIX (a str/bytes filesystem path, or a Linux abstract-namespace name): local IPC that
@@ -28,8 +30,8 @@ Address families covered by connect()/connect_ex():
       block it and LARGE/XLARGE allow it.
 
 Out of scope (not intercepted):
-    - sendto()/sendmsg() with a destination address, on a connectionless (e.g. SOCK_DGRAM) socket
-      of any family: only connect() and connect_ex() are checked.
+    - send()/sendall()/sendmsg() without a destination address: they can only reach the peer an
+      earlier connect() named, and that connect() was checked.
     - sockets created before activation, and sockets made through a `socket` class bound earlier
       (`from socket import socket` at import time): they are not instances of the patched class.
       socket.socketpair() and socket.fromfd() are covered: the stdlib builds them from the
@@ -50,7 +52,11 @@ from typing import Any, Callable
 
 from pydantic import Field
 
-from pytest_test_categories.exceptions import NetworkAccessViolationError
+from pytest_test_categories.exceptions import (
+    UNIX_SOCKET_LABEL_PREFIX,
+    NetworkAccessViolationError,
+    describe_network_target,
+)
 from pytest_test_categories.ports.network import (
     EnforcementMode,
     NetworkBlockerPort,
@@ -72,6 +78,14 @@ _AF_UNIX = getattr(socket, 'AF_UNIX', None)
 # Minimum length of an IP address tuple: (host, port).
 _MIN_IP_ADDRESS_LENGTH = 2
 
+# sendto(data, address) and sendto(data, flags, address): the argument counts after data that name a
+# destination. Any other count is a TypeError the real sendto() raises.
+_SENDTO_ADDRESS_ARITIES = frozenset({1, 2})
+
+# sendmsg(buffers[, ancdata[, flags[, address]]]): the index of address among the arguments after
+# buffers. A missing or None address sends to the connected peer.
+_SENDMSG_ADDRESS_INDEX = 2
+
 
 def _describe_non_ip_address(family: int | None, address: object) -> str:
     """Render a non-(host, port) connect() target as the host shown in violations.
@@ -87,7 +101,8 @@ def _describe_non_ip_address(family: int | None, address: object) -> str:
     if family == _AF_UNIX and isinstance(address, (str, bytes, bytearray)):
         path = os.fsdecode(bytes(address)) if isinstance(address, (bytes, bytearray)) else address
         # A leading NUL marks a Linux abstract-namespace name; '@' is the conventional spelling.
-        return f'unix:@{path[1:]}' if path.startswith('\0') else f'unix:{path}'
+        label = f'@{path[1:]}' if path.startswith('\0') else path
+        return f'{UNIX_SOCKET_LABEL_PREFIX}{label}'
 
     family_name = getattr(family, 'name', str(family))
     return f'{family_name}:{address!r}'
@@ -130,7 +145,8 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
     """Production adapter that patches socket.socket to block network access.
 
     This adapter intercepts socket connections by replacing socket.socket with
-    a wrapper class that checks permissions before allowing connections. Every
+    a wrapper class that checks permissions before allowing connections, and
+    before sendto()/sendmsg() send to a destination address. Every
     address family is checked, not only (host, port) tuples: see the module
     docstring for the per-family rules (AF_UNIX is blocked for SMALL tests and
     allowed for MEDIUM tests).
@@ -171,8 +187,8 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
     def _do_activate(self, test_size: TestSize, enforcement_mode: EnforcementMode) -> None:
         """Install socket wrapper to intercept connection attempts.
 
-        Installs a wrapper socket class that intercepts connect() calls
-        and checks them against the test size restrictions.
+        Installs a wrapper socket class that intercepts connect()/connect_ex() calls and
+        sendto()/sendmsg() destinations, and checks them against the test size restrictions.
 
         Args:
             test_size: The size category of the current test.
@@ -202,13 +218,11 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
             setattr(socket, resolver_name, self._create_patched_resolver(resolver_name))
 
     def _do_deactivate(self) -> None:
-        """Restore the original socket.socket class.
+        """Restore the original socket.socket class and name resolvers saved during activation."""
+        self._restore_socket_module()
 
-        Restores the original socket.socket class that was saved during
-        activation.
-
-        """
-        # Restore original socket class
+    def _restore_socket_module(self) -> None:
+        """Put back every socket module attribute activation replaced: the class and the resolvers."""
         original = object.__getattribute__(self, '_original_socket_class')
         if original is not None:
             socket.socket = original  # type: ignore[misc]
@@ -294,7 +308,10 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
         return True
 
     def _check_socket_connect(self, family: int | None, address: object) -> None:
-        """Enforce the size rules on a connect()/connect_ex() target of any address family.
+        """Enforce the size rules on a socket destination of any address family.
+
+        This is the one check for every destination a socket names: the address passed to
+        connect() and connect_ex(), and the destination passed to sendto() and sendmsg().
 
         An AF_INET/AF_INET6 (host, port, ...) tuple is checked by host. Anything else -- an
         AF_UNIX path, an abstract-namespace name, another family's address, or a malformed IP
@@ -303,7 +320,7 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
         Args:
             family: The socket's address family, or None for a socket class with no family
                 attribute (a stand-in, not a real socket), which is judged by the address alone.
-            address: The address passed to connect()/connect_ex().
+            address: The destination address.
 
         Raises:
             NetworkAccessViolationError: If the connection is not allowed and enforcement
@@ -315,14 +332,14 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
             host, port = address[0], address[1]
             allowed = self._do_check_connection_allowed(host, port)
         else:
-            # Port 0: a non-IP address has no port, as with the resolver checks.
-            host, port = _describe_non_ip_address(family, address), 0
+            # None: a non-IP address has no port, so none is reported.
+            host, port = _describe_non_ip_address(family, address), None
             allowed = self._is_non_ip_connection_allowed(family)
 
         if not allowed:
             self._do_on_violation(host, port, self.current_test_nodeid)
 
-    def _do_on_violation(self, host: str, port: int, test_nodeid: str) -> None:
+    def _do_on_violation(self, host: str, port: int | None, test_nodeid: str) -> None:
         """Handle a network access violation based on enforcement mode.
 
         Behavior:
@@ -331,8 +348,8 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
         - OFF: Do nothing
 
         Args:
-            host: The attempted destination host.
-            port: The attempted destination port.
+            host: The attempted destination host, or the label of a non-IP address.
+            port: The attempted destination port, or None for an address that has no port.
             test_nodeid: The pytest node ID of the violating test.
 
         Raises:
@@ -340,7 +357,7 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
 
         """
         is_strict = self.current_enforcement_mode == EnforcementMode.STRICT
-        details = f'Attempted network connection to {host}:{port}'
+        details = f'Attempted network connection to {describe_network_target(host, port)}'
 
         # Record violation via callback if set
         if self.violation_callback is not None:
@@ -363,11 +380,11 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
         This is safe to call regardless of current state.
 
         """
-        # Restore original socket if we have one stored
-        original = object.__getattribute__(self, '_original_socket_class')
-        if original is not None:
-            socket.socket = original  # type: ignore[misc]
-            object.__setattr__(self, '_original_socket_class', None)
+        # Restore the original socket class and resolvers, as deactivate() does, then forget them so
+        # a later reset() cannot undo a patch some other blocker installed in the meantime.
+        self._restore_socket_module()
+        object.__setattr__(self, '_original_socket_class', None)
+        object.__setattr__(self, '_original_resolvers', {})
 
         super().reset()
         self.current_test_size = None
@@ -430,5 +447,54 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
 
                 # If we get here, proceed with the actual connection
                 return super().connect_ex(address)  # type: ignore[no-any-return]
+
+            def sendto(self, data: Any, *args: Any) -> int:  # noqa: ANN401
+                """Check the destination then delegate to the actual sendto.
+
+                A connectionless socket sends to the address given here without ever calling
+                connect(), so this destination needs the same check connect() applies.
+
+                Args:
+                    data: The bytes to send.
+                    *args: (address,) or (flags, address), as for socket.sendto.
+
+                Returns:
+                    The number of bytes sent.
+
+                Raises:
+                    NetworkAccessViolationError: If the destination is not allowed
+                        and enforcement mode is STRICT.
+
+                """
+                if len(args) in _SENDTO_ADDRESS_ARITIES:
+                    blocker._check_socket_connect(getattr(self, 'family', None), args[-1])  # noqa: SLF001
+
+                return super().sendto(data, *args)  # type: ignore[no-any-return]
+
+            # Not every platform has sendmsg() (Windows lacks it); defining it there would make
+            # hasattr(sock, 'sendmsg') lie, so it is only overridden where the real one exists.
+            if hasattr(original_socket, 'sendmsg'):
+
+                def sendmsg(self, buffers: Any, *args: Any) -> int:  # noqa: ANN401
+                    """Check the destination, if one is given, then delegate to the actual sendmsg.
+
+                    Args:
+                        buffers: The buffers to send.
+                        *args: ancdata, flags and address, as for socket.sendmsg. A missing or
+                            None address sends to the connected peer, which connect() checked.
+
+                    Returns:
+                        The number of bytes sent.
+
+                    Raises:
+                        NetworkAccessViolationError: If the destination is not allowed
+                            and enforcement mode is STRICT.
+
+                    """
+                    if len(args) > _SENDMSG_ADDRESS_INDEX and args[_SENDMSG_ADDRESS_INDEX] is not None:
+                        address = args[_SENDMSG_ADDRESS_INDEX]
+                        blocker._check_socket_connect(getattr(self, 'family', None), address)  # noqa: SLF001
+
+                    return super().sendmsg(buffers, *args)  # type: ignore[no-any-return]
 
         return BlockingSocket

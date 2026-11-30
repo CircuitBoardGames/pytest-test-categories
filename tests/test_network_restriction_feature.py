@@ -182,6 +182,48 @@ class DescribeSmallTestNetworkRestriction:
 
         result.assert_outcomes(passed=1)
 
+    # Fires only on platforms without unix-domain sockets (Windows), where this code path does not exist.
+    @pytest.mark.skipif(not hasattr(socket, 'AF_UNIX'), reason='SKIPPED: this platform has no AF_UNIX')
+    def it_blocks_small_tests_from_sending_datagrams_without_connecting(self, pytester: pytest.Pytester) -> None:
+        """Small tests cannot sendto()/sendmsg() a destination, which needs no connect() first."""
+        pytester.makepyfile(
+            test_small_datagrams="""
+            import pytest
+            import socket
+
+            from pytest_test_categories.exceptions import NetworkAccessViolationError
+
+            @pytest.mark.small
+            def test_small_blocked_from_unix_datagram():
+                '''Small tests cannot log to syslog's /dev/log socket.'''
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                try:
+                    with pytest.raises(NetworkAccessViolationError):
+                        sock.sendto(b'x', '/dev/log')
+                    with pytest.raises(NetworkAccessViolationError):
+                        sock.sendmsg([b'x'], [], 0, '/dev/log')
+                finally:
+                    sock.close()
+
+            @pytest.mark.small
+            def test_small_blocked_from_udp_datagram():
+                '''Small tests cannot send a UDP datagram, even to localhost.'''
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    with pytest.raises(NetworkAccessViolationError):
+                        sock.sendto(b'x', ('127.0.0.1', 9))
+                finally:
+                    sock.close()
+            """
+        )
+
+        result = pytester.runpytest(
+            '-v',
+            '--test-categories-enforcement=strict',
+        )
+
+        result.assert_outcomes(passed=2)
+
 
 class DescribeLargeTestNetworkRestriction:
     """Tests for large test network restriction (all allowed)."""

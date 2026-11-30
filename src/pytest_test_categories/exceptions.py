@@ -47,12 +47,14 @@ from pytest_test_categories.errors import (
 from pytest_test_categories.types import TestSize
 
 __all__ = [
+    'UNIX_SOCKET_LABEL_PREFIX',
     'DatabaseViolationError',
     'FilesystemAccessViolationError',
     'HermeticityViolationError',
     'NetworkAccessViolationError',
     'SleepViolationError',
     'SubprocessViolationError',
+    'describe_network_target',
 ]
 
 if TYPE_CHECKING:
@@ -60,6 +62,24 @@ if TYPE_CHECKING:
 
     from pytest_test_categories.errors import ErrorCode
     from pytest_test_categories.ports.filesystem import FilesystemOperation as FsOp
+
+
+# Prefix of the host label a unix-domain socket address is reported under, e.g. 'unix:/var/run/docker.sock'.
+UNIX_SOCKET_LABEL_PREFIX = 'unix:'
+
+
+def describe_network_target(host: str, port: int | None) -> str:
+    """Render a network violation's destination for messages.
+
+    Args:
+        host: The destination host, or the label of a non-IP address (e.g. 'unix:/run/x.sock').
+        port: The destination port, or None for an address that has no port.
+
+    Returns:
+        'host:port' for an IP destination; the label alone for an address without a port.
+
+    """
+    return host if port is None else f'{host}:{port}'
 
 
 class HermeticityViolationError(Exception):
@@ -124,8 +144,9 @@ class NetworkAccessViolationError(HermeticityViolationError):
     - Large/XLarge tests: All network access allowed
 
     Attributes:
-        host: The attempted destination host.
-        port: The attempted destination port.
+        host: The attempted destination host, or the label of a non-IP address
+            ('unix:/var/run/docker.sock', 'AF_NETLINK:(0, 0)').
+        port: The attempted destination port, or None for an address that has no port.
 
     """
 
@@ -134,22 +155,27 @@ class NetworkAccessViolationError(HermeticityViolationError):
         test_size: TestSize,
         test_nodeid: str,
         host: str,
-        port: int,
+        port: int | None,
     ) -> None:
         """Initialize a network access violation error.
 
         Args:
             test_size: The test's size category.
             test_nodeid: The pytest node ID of the violating test.
-            host: The attempted destination host.
-            port: The attempted destination port.
+            host: The attempted destination host, or the label of a non-IP address.
+            port: The attempted destination port, or None for an address that has no port.
 
         """
         self.host = host
         self.port = port
 
-        remediation = self._get_remediation(test_size)
-        what_happened = f'Attempted network connection to {host}:{port}'
+        if port is not None:
+            remediation = self._get_remediation(test_size)
+        elif host.startswith(UNIX_SOCKET_LABEL_PREFIX):
+            remediation = self._get_unix_socket_remediation(test_size)
+        else:
+            remediation = self._get_other_family_remediation(test_size)
+        what_happened = f'Attempted network connection to {describe_network_target(host, port)}'
 
         super().__init__(
             test_size=test_size,
@@ -173,6 +199,28 @@ class NetworkAccessViolationError(HermeticityViolationError):
                 'Use localhost for the service (e.g., run a local mock server)',
                 'Mock the external service call',
                 'Change test category to @pytest.mark.large (if external network is required)',
+            ]
+        return []
+
+    @staticmethod
+    def _get_unix_socket_remediation(test_size: TestSize) -> list[str]:
+        """Get remediation suggestions for a unix-domain socket, which only small tests may not use."""
+        if test_size == TestSize.SMALL:
+            return [
+                'Replace the client that talks to this socket with a fake or in-memory implementation',
+                'Use dependency injection to provide that fake in place of the real socket client',
+                'Change test category to @pytest.mark.medium (medium tests may use unix-domain sockets)',
+            ]
+        return []
+
+    @staticmethod
+    def _get_other_family_remediation(test_size: TestSize) -> list[str]:
+        """Get remediation suggestions for a family that is neither IP nor AF_UNIX (netlink, packet, ...)."""
+        if test_size in (TestSize.SMALL, TestSize.MEDIUM):
+            return [
+                'Replace the code that opens this socket with a fake or in-memory implementation',
+                'Use dependency injection to provide that fake in place of the real socket',
+                'Change test category to @pytest.mark.large (this address family is not provably local)',
             ]
         return []
 

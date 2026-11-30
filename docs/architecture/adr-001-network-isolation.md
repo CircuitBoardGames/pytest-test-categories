@@ -130,7 +130,7 @@ class NetworkBlockerPort(ABC):
 
 Implements `NetworkBlockerPort` by:
 - Storing reference to original `socket.socket`
-- Replacing with `GuardedSocket` that intercepts `connect()` calls
+- Replacing with `GuardedSocket` that intercepts `connect()`/`connect_ex()` calls and the destination of `sendto()`/`sendmsg()`
 - Delegating violation handling based on enforcement mode
 - Restoring original socket on deactivation
 

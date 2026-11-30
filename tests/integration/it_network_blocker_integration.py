@@ -15,6 +15,7 @@ import sys
 import tempfile
 import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -22,6 +23,9 @@ from pytest_test_categories.adapters.network import SocketPatchingNetworkBlocker
 from pytest_test_categories.exceptions import NetworkAccessViolationError
 from pytest_test_categories.ports.network import EnforcementMode
 from pytest_test_categories.types import TestSize
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 @pytest.mark.medium
@@ -286,7 +290,8 @@ class DescribeSocketPatchingNetworkBlockerUnixSockets:
                 sock.connect(path)
 
             assert exc_info.value.host == f'unix:{path}'
-            assert exc_info.value.port == 0
+            assert exc_info.value.port is None
+            assert f'unix:{path}:' not in str(exc_info.value)
             assert exc_info.value.test_size == TestSize.SMALL
 
         finally:
@@ -361,7 +366,7 @@ class DescribeSocketPatchingNetworkBlockerUnixSockets:
                 sock.connect(path)
 
             assert recorded == [
-                ('network', 'test_mod.py::test_fn', f'Attempted network connection to unix:{path}:0', False)
+                ('network', 'test_mod.py::test_fn', f'Attempted network connection to unix:{path}', False)
             ]
 
         finally:
@@ -420,6 +425,170 @@ class DescribeSocketPatchingNetworkBlockerUnixSockets:
             blocker.reset()
             if sock is not None:
                 sock.close()
+
+
+@pytest.fixture
+def unix_datagram_server() -> Iterator[tuple[socket.socket, str]]:
+    """Yield a bound, non-blocking AF_UNIX datagram socket and its path, removed afterwards."""
+    # mkdtemp, not tmp_path: AF_UNIX paths are capped near 104 bytes, and tmp_path embeds the test name.
+    directory = tempfile.mkdtemp(prefix='ptc')
+    path = str(Path(directory) / 'd.sock')
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    server.bind(path)
+    server.settimeout(0)  # non-blocking: an empty receive raises BlockingIOError
+    try:
+        yield server, path
+    finally:
+        server.close()
+        shutil.rmtree(directory)
+
+
+@pytest.fixture
+def udp_localhost_server() -> Iterator[tuple[socket.socket, tuple[str, int]]]:
+    """Yield a bound, non-blocking UDP socket on 127.0.0.1 and its address."""
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(('127.0.0.1', 0))
+    server.settimeout(0)  # non-blocking: an empty receive raises BlockingIOError
+    try:
+        yield server, server.getsockname()
+    finally:
+        server.close()
+
+
+@pytest.mark.medium
+@requires_af_unix
+class DescribeSocketPatchingNetworkBlockerDatagramDestinations:
+    """Integration tests for sendto()/sendmsg() destinations on real connectionless sockets (#35).
+
+    The receiving socket is bound before activate() and the sending one is created after it, as in
+    the unix socket tests above. A datagram the blocker let through is waiting at the receiver.
+    """
+
+    def it_blocks_unix_datagram_sendto_for_small_test(self, unix_datagram_server: tuple[socket.socket, str]) -> None:
+        """Verify a small test cannot sendto() a live unix datagram socket, as with /dev/log."""
+        server, path = unix_datagram_server
+        blocker = SocketPatchingNetworkBlocker()
+        sock = None
+
+        try:
+            blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                sock.sendto(b'x', path)
+
+            assert exc_info.value.host == f'unix:{path}'
+            assert exc_info.value.port is None
+
+        finally:
+            blocker.reset()
+            if sock is not None:
+                sock.close()
+
+        with pytest.raises(BlockingIOError):
+            server.recv(16)
+
+    def it_blocks_unix_datagram_sendmsg_for_small_test(self, unix_datagram_server: tuple[socket.socket, str]) -> None:
+        """Verify a small test cannot sendmsg() to a live unix datagram socket."""
+        server, path = unix_datagram_server
+        blocker = SocketPatchingNetworkBlocker()
+        sock = None
+
+        try:
+            blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+
+            with pytest.raises(NetworkAccessViolationError):
+                sock.sendmsg([b'x'], [], 0, path)
+
+        finally:
+            blocker.reset()
+            if sock is not None:
+                sock.close()
+
+        with pytest.raises(BlockingIOError):
+            server.recv(16)
+
+    def it_blocks_udp_sendto_for_small_test(self, udp_localhost_server: tuple[socket.socket, tuple[str, int]]) -> None:
+        """Verify a small test cannot send a UDP datagram, even to localhost, in either sendto() form."""
+        server, address = udp_localhost_server
+        blocker = SocketPatchingNetworkBlocker()
+        sock = None
+
+        try:
+            blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                sock.sendto(b'x', address)
+            with pytest.raises(NetworkAccessViolationError):
+                sock.sendto(b'x', 0, address)
+
+            assert (exc_info.value.host, exc_info.value.port) == address
+
+        finally:
+            blocker.reset()
+            if sock is not None:
+                sock.close()
+
+        with pytest.raises(BlockingIOError):
+            server.recv(16)
+
+    def it_reports_unix_datagram_violation_in_warn_mode(self, unix_datagram_server: tuple[socket.socket, str]) -> None:
+        """Verify WARN mode records the sendto() destination, without a port, and lets it send."""
+        server, path = unix_datagram_server
+        recorded: list[tuple[str, str, str, bool]] = []
+        blocker = SocketPatchingNetworkBlocker()
+        blocker.violation_callback = lambda kind, nodeid, details, *, failed: recorded.append(
+            (kind, nodeid, details, failed)
+        )
+        sock = None
+
+        try:
+            blocker.activate(TestSize.SMALL, EnforcementMode.WARN)
+            blocker.current_test_nodeid = 'test_mod.py::test_fn'
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+
+            assert sock.sendto(b'x', path) == 1
+
+        finally:
+            blocker.reset()
+            if sock is not None:
+                sock.close()
+
+        assert recorded == [('network', 'test_mod.py::test_fn', f'Attempted network connection to unix:{path}', False)]
+        assert server.recv(16) == b'x'
+
+    def it_allows_medium_test_datagrams_to_localhost_and_unix_sockets__control(
+        self,
+        unix_datagram_server: tuple[socket.socket, str],
+        udp_localhost_server: tuple[socket.socket, tuple[str, int]],
+    ) -> None:
+        """Verify a medium test may still send datagrams to localhost UDP and to a unix socket.
+
+        PASSES ON BASE: sendto()/sendmsg() were not checked at all.
+        """
+        unix_server, path = unix_datagram_server
+        udp_server, address = udp_localhost_server
+        blocker = SocketPatchingNetworkBlocker()
+        unix_sock = udp_sock = None
+
+        try:
+            blocker.activate(TestSize.MEDIUM, EnforcementMode.STRICT)
+            unix_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+            assert unix_sock.sendto(b'u', path) == 1
+            assert udp_sock.sendmsg([b'i'], [], 0, address) == 1
+
+        finally:
+            blocker.reset()
+            for sock in (unix_sock, udp_sock):
+                if sock is not None:
+                    sock.close()
+
+        assert unix_server.recv(16) == b'u'
+        assert udp_server.recv(16) == b'i'
 
 
 @pytest.mark.large

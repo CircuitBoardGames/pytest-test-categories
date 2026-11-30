@@ -390,6 +390,17 @@ class DescribeSocketPatchingNetworkBlocker:
 
         assert socket.socket is original_socket
 
+    def it_restores_the_name_resolvers_on_reset(self) -> None:
+        """Verify reset() puts back the four resolvers activate() wrapped, as deactivate() does."""
+        resolver_names = ('getaddrinfo', 'gethostbyname', 'gethostbyname_ex', 'getnameinfo')
+        originals = {name: getattr(socket, name) for name in resolver_names}
+        blocker = SocketPatchingNetworkBlocker()
+
+        blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+        blocker.reset()
+
+        assert {name: getattr(socket, name) for name in resolver_names} == originals
+
 
 @contextmanager
 def _blocker_over_stub(resolver_name: str, stub: object, test_size: TestSize) -> Iterator[None]:
@@ -642,6 +653,171 @@ class DescribeLocalhostAllowlistBypass:
             setattr(socket, resolver_name, resolver)
 
         real_resolver.assert_not_called()
+
+
+class _RecordingSocket:
+    """Stands in for the real socket class so no datagram can leave the process."""
+
+    def __init__(self, family: int = socket.AF_INET, *args: object, **kwargs: object) -> None:
+        self.family = family
+        self.sent: list[tuple[str, tuple[object, ...]]] = []
+
+    def sendto(self, data: bytes, *args: object) -> int:
+        self.sent.append(('sendto', (data, *args)))
+        return len(data)
+
+    def sendmsg(self, buffers: list[bytes], *args: object) -> int:
+        self.sent.append(('sendmsg', (buffers, *args)))
+        return sum(len(buffer) for buffer in buffers)
+
+
+@contextmanager
+def _blocker_over_recording_socket(test_size: TestSize) -> Iterator[None]:
+    """Activate a production blocker over _RecordingSocket, undoing both before returning.
+
+    Restored by hand, in the test body, for the reason _blocker_over_stub gives.
+    """
+    socket_class = socket.socket
+    socket.socket = _RecordingSocket  # type: ignore[misc,assignment]
+    try:
+        blocker = SocketPatchingNetworkBlocker()
+        blocker.activate(test_size, EnforcementMode.STRICT)
+        try:
+            yield
+        finally:
+            blocker.deactivate()
+    finally:
+        socket.socket = socket_class  # type: ignore[misc]
+
+
+# Fires only where unix-domain sockets do not exist (Windows), so the code path under test is absent
+# by design; CI runs on Linux, where it never fires.
+requires_af_unix = pytest.mark.skipif(
+    not hasattr(socket, 'AF_UNIX'), reason='SKIPPED: this platform has no AF_UNIX (unix-domain sockets)'
+)
+
+# Each send names its destination in a different argument position.
+SEND_WITH_DESTINATION = {
+    'sendto': lambda sock, address: sock.sendto(b'x', address),
+    'sendto_with_flags': lambda sock, address: sock.sendto(b'x', 0, address),
+    'sendmsg': lambda sock, address: sock.sendmsg([b'x'], [], 0, address),
+}
+
+
+@pytest.mark.small
+class DescribeSocketPatchingNetworkBlockerSendDestinations:
+    """sendto()/sendmsg() with a destination go through the same check as connect() (#35).
+
+    A connectionless socket sends to the address it is given without ever calling connect(), so
+    these destinations used to reach the real socket unchecked on every address family.
+    """
+
+    @pytest.mark.parametrize('send_name', SEND_WITH_DESTINATION)
+    @pytest.mark.parametrize(
+        ('test_size', 'address'),
+        [
+            (TestSize.SMALL, ('127.0.0.1', 53)),
+            (TestSize.SMALL, ('8.8.8.8', 53)),
+            (TestSize.MEDIUM, ('8.8.8.8', 53)),
+            (TestSize.MEDIUM, ('127.evil.attacker.com', 53)),
+        ],
+    )
+    def it_blocks_ip_destinations_the_size_forbids(
+        self, send_name: str, test_size: TestSize, address: tuple[str, int]
+    ) -> None:
+        """Verify an IP destination is refused before the datagram reaches the real socket."""
+        with _blocker_over_recording_socket(test_size):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                SEND_WITH_DESTINATION[send_name](sock, address)
+
+        assert (exc_info.value.host, exc_info.value.port) == address
+        assert sock.sent == []
+
+    @pytest.mark.parametrize('send_name', SEND_WITH_DESTINATION)
+    @pytest.mark.parametrize(
+        ('test_size', 'address'),
+        [
+            (TestSize.MEDIUM, ('127.0.0.1', 53)),
+            (TestSize.MEDIUM, ('::1', 53, 0, 0)),
+            (TestSize.LARGE, ('8.8.8.8', 53)),
+            (TestSize.XLARGE, ('8.8.8.8', 53)),
+        ],
+    )
+    def it_allows_ip_destinations_the_size_permits__control(
+        self, send_name: str, test_size: TestSize, address: tuple[object, ...]
+    ) -> None:
+        """Verify localhost (medium) and any host (large, xlarge) still reach the real socket.
+
+        PASSES ON BASE: nothing was checked before, so these were sent too.
+        """
+        with _blocker_over_recording_socket(test_size):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            assert SEND_WITH_DESTINATION[send_name](sock, address) == 1
+
+        assert len(sock.sent) == 1
+
+    @requires_af_unix
+    @pytest.mark.parametrize('send_name', SEND_WITH_DESTINATION)
+    def it_blocks_unix_destinations_for_small_tests(self, send_name: str) -> None:
+        """Verify a unix datagram to a path such as /dev/log is refused and labelled without a port."""
+        with _blocker_over_recording_socket(TestSize.SMALL):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                SEND_WITH_DESTINATION[send_name](sock, '/dev/log')
+
+        assert exc_info.value.host == 'unix:/dev/log'
+        assert exc_info.value.port is None
+        assert sock.sent == []
+
+    @requires_af_unix
+    @pytest.mark.parametrize('send_name', SEND_WITH_DESTINATION)
+    @pytest.mark.parametrize('test_size', [TestSize.MEDIUM, TestSize.LARGE, TestSize.XLARGE])
+    def it_allows_unix_destinations_for_medium_and_larger_tests__control(
+        self, send_name: str, test_size: TestSize
+    ) -> None:
+        """Verify a unix datagram, local IPC, still reaches the real socket for medium and larger tests.
+
+        PASSES ON BASE: nothing was checked before.
+        """
+        with _blocker_over_recording_socket(test_size):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            assert SEND_WITH_DESTINATION[send_name](sock, '/dev/log') == 1
+
+    @pytest.mark.parametrize('send_name', SEND_WITH_DESTINATION)
+    def it_blocks_other_family_destinations_for_medium_tests(self, send_name: str) -> None:
+        """Verify a family that is neither IP nor AF_UNIX is refused for medium tests.
+
+        The stand-in opens no real socket, so AF_UNSPEC, which every platform defines, stands in for
+        netlink, packet or bluetooth; the integration tests send nothing on those families.
+        """
+        with _blocker_over_recording_socket(TestSize.MEDIUM):
+            sock = socket.socket(socket.AF_UNSPEC, socket.SOCK_DGRAM)
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                SEND_WITH_DESTINATION[send_name](sock, (0, 0))
+
+        assert exc_info.value.host == 'AF_UNSPEC:(0, 0)'
+        assert sock.sent == []
+
+    @pytest.mark.parametrize(
+        'args',
+        [
+            ([b'x'],),
+            ([b'x'], []),
+            ([b'x'], [], 0),
+            ([b'x'], [], 0, None),
+        ],
+    )
+    def it_leaves_sendmsg_without_a_destination_to_the_connected_peer__control(self, args: tuple[object, ...]) -> None:
+        """Verify sendmsg() with no (or a None) address is not a violation: connect() named that peer.
+
+        PASSES ON BASE: sendmsg() was never checked.
+        """
+        with _blocker_over_recording_socket(TestSize.SMALL):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            assert sock.sendmsg(*args) == 1
+
+        assert sock.sent == [('sendmsg', args)]
 
 
 @pytest.mark.small
