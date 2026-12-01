@@ -519,8 +519,8 @@ def _packages_used_by(callables: tuple[object, ...]) -> set[str]:
     It does not follow helpers or base classes imported from other modules,
     objects passed in as arguments, attributes of other objects, decorators that
     do not set ``__wrapped__`` (such as ``functools.partial``), classes held in a
-    closure, import functions called with a computed name or, inside an assertion,
-    by a local name, or code reached through ``getattr``/``eval``.
+    closure, a class its own method instantiates or passes on, import functions
+    called with a computed name or, inside an assertion, by a local name, or code reached through ``getattr``/``eval``.
     Library code outside the function's own module is not followed.
 
     Each code object is disassembled once per process (see ``_code_facts``). The
@@ -588,7 +588,8 @@ def _follow_global(
     if (
         owner is not None
         and isinstance(value, type)
-        and issubclass(owner, value)
+        # not issubclass(): a TypedDict or a Protocol raises there, and the caller would drop the whole scan
+        and value in owner.__mro__
         and value.__module__ == namespace.get('__name__')
     ):
         detected: set[str] = set()

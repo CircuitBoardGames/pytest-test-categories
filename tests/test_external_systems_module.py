@@ -29,7 +29,7 @@ import json
 import sys
 from importlib import import_module
 from types import ModuleType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 import pytest
 from icontract import ViolationError
@@ -297,6 +297,15 @@ class _CallsSuperInSetup:
 
     def uses_docker(self) -> object:
         return fake_docker
+
+
+class _Payload(TypedDict):
+    name: str
+
+
+class _BuildsATypedDict:
+    def uses_docker(self) -> object:
+        return fake_docker, _Payload(name='db')
 
 
 class _NamesItsOwnClass:
@@ -942,6 +951,13 @@ class DescribeExternalSystemsDetectorCodeInspection:
         monkeypatch.delitem(sys.modules, 'testcontainers.postgres', raising=False)
 
         assert _detect(_imports_with_importorskip, _imports_with_import_module) == set()
+
+    def it_scans_a_method_that_names_a_typed_dict__control(self) -> None:
+        """A same-module ``TypedDict`` refuses ``issubclass``; asking it must not cost the test its warning.
+
+        PASSES ON BASE: the old scan never compared a global with the method's own class.
+        """
+        assert _detect(_BuildsATypedDict.uses_docker) == {'docker'}
 
     def it_follows_only_what_a_method_reads_from_its_own_class(self) -> None:
         """``super(Cls, self)`` in a hook does not put every method of the class behind every test of it."""
