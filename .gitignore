@@ -42,3 +42,4 @@ docs/api/
 .worktrees/
 .ci-scope/
 .ci-venv/
+.ci-venv-*/

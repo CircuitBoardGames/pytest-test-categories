@@ -689,3 +689,242 @@ class DescribeExternalSystemsImportedBeforeTheTestRuns:
 
         result.assert_outcomes(passed=1)
         assert 'ExternalSystemsWarning' not in result.stdout.str()
+
+
+class DescribeExternalSystemsReachedOutsideTheTestBody:
+    """Regression tests for #37: code the scan of #15 still missed.
+
+    Each module imports docker at top level, so the package is already in
+    sys.modules when the test starts and only inspecting the code the test
+    runs can report it.
+    """
+
+    @pytest.mark.parametrize(
+        'test_module',
+        [
+            pytest.param(
+                """
+                import functools
+                import pytest
+                import docker
+
+                @functools.lru_cache
+                def make_client():
+                    return docker.from_env()
+
+                @pytest.mark.medium
+                def test_it():
+                    assert make_client() is not None
+                """,
+                id='lru-cache-helper',
+            ),
+            pytest.param(
+                """
+                import functools
+                import pytest
+                import docker
+
+                @functools.cache
+                def make_client():
+                    return docker.from_env()
+
+                @pytest.mark.medium
+                def test_it():
+                    assert make_client() is not None
+                """,
+                id='cache-helper',
+            ),
+            pytest.param(
+                """
+                import pytest
+                import docker
+
+                class Base:
+                    def start(self):
+                        return docker.from_env()
+
+                class Stack(Base):
+                    pass
+
+                stack = Stack()
+
+                @pytest.mark.medium
+                def test_it():
+                    assert stack.start() is not None
+                """,
+                id='inherited-method',
+            ),
+            pytest.param(
+                """
+                import pytest
+                import docker
+
+                @pytest.mark.medium
+                class TestIt:
+                    def setup_method(self):
+                        self.client = docker.from_env()
+
+                    def test_it(self):
+                        assert self.client is not None
+                """,
+                id='setup-method',
+            ),
+            pytest.param(
+                """
+                import pytest
+                import docker
+
+                @pytest.mark.medium
+                class TestIt:
+                    @classmethod
+                    def setup_class(cls):
+                        cls.client = docker.from_env()
+
+                    def test_it(self):
+                        assert self.client is not None
+                """,
+                id='setup-class',
+            ),
+            pytest.param(
+                """
+                import pytest
+                import docker
+
+                def setup_module(module):
+                    module.client = docker.from_env()
+
+                @pytest.mark.medium
+                def test_it():
+                    assert client is not None
+                """,
+                id='setup-module',
+            ),
+            pytest.param(
+                """
+                import pytest
+                import docker
+
+                def setup_function(function):
+                    function.client = docker.from_env()
+
+                @pytest.mark.medium
+                def test_it():
+                    assert test_it.client is not None
+                """,
+                id='setup-function',
+            ),
+            pytest.param(
+                """
+                import unittest
+                import pytest
+                import docker
+
+                @pytest.mark.medium
+                class TestIt(unittest.TestCase):
+                    def setUp(self):
+                        self.client = docker.from_env()
+
+                    def test_it(self):
+                        assert self.client is not None
+                """,
+                id='unittest-setUp',
+            ),
+            pytest.param(
+                """
+                import unittest
+                import pytest
+                import docker
+
+                @pytest.mark.medium
+                class TestIt(unittest.TestCase):
+                    @classmethod
+                    def setUpClass(cls):
+                        cls.client = docker.from_env()
+
+                    def test_it(self):
+                        assert self.client is not None
+                """,
+                id='unittest-setUpClass',
+            ),
+            pytest.param(
+                """
+                import pytest
+                import docker
+
+                @pytest.mark.medium
+                def test_it():
+                    assert pytest.importorskip('docker').from_env() is not None
+                """,
+                id='importorskip-already-imported',
+            ),
+            pytest.param(
+                """
+                import importlib
+                import pytest
+                import docker
+
+                @pytest.mark.medium
+                def test_it():
+                    assert importlib.import_module('docker').from_env() is not None
+                """,
+                id='import-module-already-imported',
+            ),
+        ],
+    )
+    def it_warns_for_docker_reached_outside_the_test_body(
+        self,
+        pytester: pytest.Pytester,
+        test_module: str,
+    ) -> None:
+        """Cached helper factories, inherited methods, xunit/unittest set-up and import functions are inspected."""
+        pytester.makepyfile(docker='def from_env():\n    return object()\n')
+        pytester.makepyfile(test_reached=test_module)
+
+        result = pytester.runpytest('-v', '--test-categories-enforcement=warn', '-W', 'default')
+
+        result.assert_outcomes(passed=1, warnings=1)
+        assert 'uses external system packages: docker' in result.stdout.str()
+
+    def it_does_not_warn_for_set_up_that_uses_no_external_system__control(
+        self,
+        pytester: pytest.Pytester,
+    ) -> None:
+        """Set-up methods and unittest hooks that never touch docker add no warning.
+
+        PASSES ON BASE: the old scan never read set-up methods, so it warned for neither test.
+        """
+        pytester.makepyfile(docker='def from_env():\n    return object()\n')
+        pytester.makepyfile(
+            test_plain_setup="""
+            import unittest
+            import pytest
+            import docker
+
+            def setup_module(module):
+                module.ready = True
+
+            @pytest.mark.medium
+            class TestXunit:
+                def setup_method(self):
+                    self.value = 1
+
+                def test_it(self):
+                    assert self.value == 1
+
+            @pytest.mark.medium
+            class TestUnit(unittest.TestCase):
+                def setUp(self):
+                    self.value = 1
+
+                def tearDown(self):
+                    self.value = 0
+
+                def test_it(self):
+                    assert self.value == 1
+            """
+        )
+
+        result = pytester.runpytest('-v', '--test-categories-enforcement=warn', '-W', 'default')
+
+        result.assert_outcomes(passed=2)
+        assert 'ExternalSystemsWarning' not in result.stdout.str()

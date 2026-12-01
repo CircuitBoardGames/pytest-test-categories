@@ -20,14 +20,20 @@ for medium tests, so we emit warnings rather than errors.
 
 from __future__ import annotations
 
+import collections
+import dis
 import functools
+import gc
+import importlib
 import json
 import sys
 from types import ModuleType
+from typing import TYPE_CHECKING
 
 import pytest
 from icontract import ViolationError
 
+from pytest_test_categories.adapters import external_systems
 from pytest_test_categories.adapters.external_systems import (
     ExternalSystemsDetector,
     ExternalSystemsWarning,
@@ -39,6 +45,9 @@ from pytest_test_categories.ports.network import (
     EnforcementMode,
 )
 from pytest_test_categories.types import TestSize
+
+if TYPE_CHECKING:
+    from pytest_mock import MockerFixture
 
 # Module-level stand-ins for code a test might run. They mirror a test module that
 # imported docker/testcontainers at top level during collection (#15). None of the
@@ -186,6 +195,157 @@ class _TestClassWithHelpers:
     @staticmethod
     def static_reading_argument_attribute(other: _TestClassWithHelpers) -> object:
         return other.helper
+
+
+# Code the scan of #15 missed (#37): cached helper factories, inherited methods, closures
+# (how pytest runs setup_method/setup_class) and import functions given a literal name.
+@functools.lru_cache
+def _lru_cached_docker_factory() -> object:
+    return fake_docker
+
+
+@functools.cache
+def _cached_container_factory() -> object:
+    return FakePostgresContainer()
+
+
+def _calls_lru_cached_helper() -> object:
+    return _lru_cached_docker_factory()
+
+
+def _calls_cached_helper() -> object:
+    return _cached_container_factory()
+
+
+class _HarnessWithCachedMembers:
+    @functools.cached_property
+    def client(self) -> object:
+        return fake_docker
+
+    @functools.cache  # noqa: B019
+    def container(self) -> object:
+        return FakePostgresContainer()
+
+
+def _uses_class_with_cached_members() -> object:
+    return _HarnessWithCachedMembers
+
+
+class _BaseStack:
+    def start(self) -> object:
+        return fake_docker
+
+
+class _DerivedStack(_BaseStack):
+    pass
+
+
+derived_stack = _DerivedStack()
+
+
+def _uses_inherited_method_of_module_level_instance() -> object:
+    return derived_stack.start()
+
+
+def _uses_inherited_method_of_local_class() -> object:
+    return _DerivedStack().start()
+
+
+def _closing_over(value: object) -> object:
+    def fixture() -> object:
+        return value() if callable(value) else value
+
+    return fixture
+
+
+class _XunitStyleTestClass:
+    def setup_method(self) -> None:
+        self.client = self.make_client()
+
+    def make_client(self) -> object:
+        return fake_docker
+
+
+def _with_an_empty_closure_cell() -> object:
+    late: object = fake_docker
+
+    def fixture() -> object:
+        return late  # noqa: F821
+
+    del late  # empties the cell fixture closes over
+    return fixture
+
+
+def _imports_with_importorskip() -> None:
+    pytest.importorskip('docker')
+
+
+def _asserts_importorskip() -> None:
+    # This module is a test module, so pytest rewrites this assert and stores each operand in a temporary first
+    assert pytest.importorskip('docker') is not None
+
+
+def _imports_with_import_module() -> None:
+    importlib.import_module('testcontainers.postgres')
+
+
+def _imports_with_import_module_keyword() -> None:
+    importlib.import_module(name='docker')
+
+
+def _imports_with_local_import_module() -> None:
+    from importlib import import_module
+
+    import_module('docker')
+
+
+def _imports_with_dunder_import() -> None:
+    __import__('docker')
+
+
+def _imports_with_a_relative_name() -> None:
+    importlib.import_module('.docker', package='plain')
+
+
+def _imports_a_computed_name(name: str) -> None:
+    importlib.import_module(name)
+
+
+def _mentions_docker_without_importing_it() -> object:
+    return {'image': str('docker'), 'tool': 'testcontainers'}  # noqa: UP018
+
+
+_SCAN_COST_SOURCE = """
+def helper():
+    return client
+
+class Stack:
+    def first(self):
+        return helper()
+
+    def second(self):
+        return [helper() for _ in range(2)]
+
+stack = Stack()
+
+def test_function():
+    return stack.first()
+"""
+
+
+def _scan_cost_namespace() -> dict[str, object]:
+    """Return a fresh module namespace, so its code objects are new to the process-wide cache."""
+    namespace: dict[str, object] = {'__name__': 'scan_cost_fixture', 'client': fake_docker}
+    exec(compile(_SCAN_COST_SOURCE, '<scan-cost-fixture>', 'exec'), namespace)  # noqa: S102
+    return namespace
+
+
+def _detect(*callables: object) -> set[str]:
+    detector = ExternalSystemsDetector(current_test_callables=callables)
+    detector.activate(TestSize.MEDIUM, EnforcementMode.WARN)
+    detected = detector.check_external_systems_detected()
+    detector.deactivate()
+    return detected
 
 
 @pytest.mark.small
@@ -693,6 +853,47 @@ class DescribeExternalSystemsDetectorCodeInspection:
         detector.deactivate()
         assert detected == set()
 
+    @pytest.mark.parametrize(
+        ('test_callable', 'expected'),
+        [
+            pytest.param(_calls_lru_cached_helper, {'docker'}, id='lru-cache-helper'),
+            pytest.param(_calls_cached_helper, {'testcontainers'}, id='cache-helper'),
+            pytest.param(_lru_cached_docker_factory, {'docker'}, id='lru-cache-callable'),
+            pytest.param(_uses_class_with_cached_members, {'docker', 'testcontainers'}, id='cached-class-members'),
+            pytest.param(_uses_inherited_method_of_module_level_instance, {'docker'}, id='inherited-instance-method'),
+            pytest.param(_uses_inherited_method_of_local_class, {'docker'}, id='inherited-class-method'),
+            pytest.param(_closing_over(_references_docker_module), {'docker'}, id='closure-function'),
+            pytest.param(_closing_over(fake_docker), {'docker'}, id='closure-value'),
+            pytest.param(_closing_over(_XunitStyleTestClass.setup_method), {'docker'}, id='closure-setup-method'),
+            pytest.param(_imports_with_importorskip, {'docker'}, id='importorskip'),
+            pytest.param(_asserts_importorskip, {'docker'}, id='importorskip-in-rewritten-assert'),
+            pytest.param(_imports_with_import_module, {'testcontainers'}, id='import-module'),
+            pytest.param(_imports_with_import_module_keyword, {'docker'}, id='import-module-keyword'),
+            pytest.param(_imports_with_local_import_module, {'docker'}, id='local-import-module'),
+            pytest.param(_imports_with_dunder_import, {'docker'}, id='dunder-import'),
+        ],
+    )
+    def it_detects_code_the_first_code_scan_missed(self, test_callable: object, expected: set[str]) -> None:
+        """Regression tests for #37: decorated helpers, inherited methods, closures and import functions."""
+        assert _detect(test_callable) == expected
+
+    @pytest.mark.parametrize(
+        'test_callable',
+        [
+            pytest.param(_closing_over(_uses_no_external_systems), id='closure-without-external-systems'),
+            pytest.param(_with_an_empty_closure_cell(), id='empty-closure-cell'),
+            pytest.param(_imports_with_a_relative_name, id='import-module-relative-name'),
+            pytest.param(_imports_a_computed_name, id='import-module-computed-name'),
+            pytest.param(_mentions_docker_without_importing_it, id='package-name-as-plain-string'),
+        ],
+    )
+    def it_ignores_closures_and_strings_that_import_nothing__control(self, test_callable: object) -> None:
+        """Closures and string constants are only reported when they reach or import an external system.
+
+        PASSES ON BASE: the old scan read neither closures nor import-function arguments, so it reported nothing.
+        """
+        assert _detect(test_callable) == set()
+
     def it_detects_packages_used_by_fixture_functions(self) -> None:
         """A fixture function using a container is reported for the test."""
         detector = ExternalSystemsDetector(
@@ -737,3 +938,58 @@ class DescribeExternalSystemsDetectorCodeInspection:
         detector.reset()
 
         assert detector.current_test_callables == ()
+
+
+@pytest.mark.small
+class DescribeExternalSystemsDetectorScanCost:
+    """Regression tests for #37: each code object is disassembled once, not on every medium test."""
+
+    def it_disassembles_each_code_object_once_in_a_scan(self, mocker: MockerFixture) -> None:
+        """One scan reads every reachable code object (the test, a helper and two methods) exactly once."""
+        namespace = _scan_cost_namespace()
+        spy = mocker.spy(dis, 'get_instructions')
+
+        detected = _detect(namespace['test_function'])
+
+        disassembled = collections.Counter(call.args[0] for call in spy.call_args_list)
+        assert detected == {'docker'}
+        assert {'test_function', 'helper', 'first', 'second'} <= {code.co_name for code in disassembled}
+        assert set(disassembled.values()) == {1}
+
+    def it_does_not_disassemble_again_for_later_tests(self, mocker: MockerFixture) -> None:
+        """A second medium test running the same code reuses the cached facts."""
+        namespace = _scan_cost_namespace()
+        first = _detect(namespace['test_function'])
+        spy = mocker.spy(dis, 'get_instructions')
+
+        second = _detect(namespace['test_function'])
+
+        assert first == second == {'docker'}
+        assert spy.call_count == 0
+
+    def it_looks_up_names_again_on_every_scan__control(self) -> None:
+        """Only code facts are cached: a global rebound between tests changes the result.
+
+        PASSES ON BASE: the old scan cached nothing, so it always saw the current bindings.
+        """
+        namespace = _scan_cost_namespace()
+        before = _detect(namespace['test_function'])
+
+        namespace['client'] = object()
+        after = _detect(namespace['test_function'])
+
+        assert before == {'docker'}
+        assert after == set()
+
+    def it_forgets_the_facts_of_freed_code(self) -> None:
+        """The cache holds no strong reference, so code that goes away does not stay cached."""
+        namespace = _scan_cost_namespace()
+        _detect(namespace['test_function'])
+        cached = set(external_systems._CODE_FACTS)
+        code_ids = {id(namespace['test_function'].__code__), id(namespace['helper'].__code__)}  # type: ignore[attr-defined]
+
+        namespace.clear()
+        gc.collect()
+
+        assert code_ids <= cached
+        assert not code_ids & set(external_systems._CODE_FACTS)

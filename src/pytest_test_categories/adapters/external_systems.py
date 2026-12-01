@@ -11,21 +11,31 @@ The ExternalSystemsDetector follows hexagonal architecture principles:
 Detection Strategy:
 1. Static usage: inspect the bytecode of the test function and of the fixture
    functions it used (set via ``current_test_callables``). A test uses an
-   external system when that code imports one of the packages, or references a
-   global name bound to a module, class or object from one of them. Functions,
-   classes and class instances defined in the same module are followed, as are
-   attributes read from ``self``/``cls`` (``self.helper()`` in a test class).
+   external system when that code imports one of the packages (with an import
+   statement, or by calling ``pytest.importorskip``, ``importlib.import_module``
+   or ``__import__`` with a literal name), or references a global name bound to
+   a module, class or object from one of them. Functions, classes and class
+   instances defined in the same module are followed (with the methods of their
+   same-module base classes), as are functions decorated with ``functools.wraps``,
+   ``functools.lru_cache`` or ``functools.cache``, functions held in a closure
+   (how pytest runs ``setup_method``/``setup_class``), and attributes read from
+   ``self``/``cls`` (``self.helper()`` in a test class).
 2. Dynamic imports: snapshot sys.modules keys before the test and report external
    system packages imported for the first time while it ran (for example via
-   ``importlib.import_module`` or a third-party helper).
+   a third-party helper).
 
 Static usage is what catches the common case: test modules and conftest files
 import docker/testcontainers at top level during collection, long before any
 per-test snapshot, so a snapshot diff alone never sees those imports.
 
+Cost: each code object is disassembled once per process and its facts are cached
+(see ``_code_facts``); later tests only repeat the cheap name lookups.
+
 Limits: this is best-effort static inspection, not complete detection. Helpers
-imported from other modules, objects passed in as arguments, attributes of other
-objects, and code reached through ``getattr``/``eval`` are not followed.
+and base classes imported from other modules, objects passed in as arguments,
+attributes of other objects, decorators that do not set ``__wrapped__``,
+import functions called with a computed module name, and code reached through
+``getattr``/``eval`` are not followed.
 
 Detected Packages:
 - testcontainers (testcontainers-python for containerized testing)
@@ -52,10 +62,14 @@ See Also:
 from __future__ import annotations
 
 import dis
+import functools
 import inspect
+import itertools
 import sys
 import types
 import warnings
+import weakref
+from typing import NamedTuple
 
 from pydantic import Field
 
@@ -253,20 +267,43 @@ def _external_package_of(value: object) -> str | None:
 def _as_function(candidate: object) -> types.FunctionType | None:
     """Return the plain Python function behind a function, method, static/class method or property.
 
-    Decorators that set ``__wrapped__`` (functools.wraps) are unwrapped so the
-    decorated function's own code is inspected. Anything else yields None.
+    A property or ``functools.cached_property`` yields its getter. Decorators
+    that set ``__wrapped__`` (``functools.wraps``, ``functools.lru_cache``,
+    ``functools.cache``) are unwrapped so the decorated function's own code is
+    inspected. Anything else yields None.
     """
     if isinstance(candidate, property):
         candidate = candidate.fget
+    elif isinstance(candidate, functools.cached_property):
+        candidate = candidate.func
     if isinstance(candidate, (types.MethodType, staticmethod, classmethod)):
         candidate = candidate.__func__
-    if not isinstance(candidate, types.FunctionType):
-        return None
-    try:
-        unwrapped = inspect.unwrap(candidate)
-    except ValueError:
-        return candidate
-    return unwrapped if isinstance(unwrapped, types.FunctionType) else candidate
+    return _innermost_function(candidate)
+
+
+def _innermost_function(candidate: object) -> types.FunctionType | None:
+    """Return the innermost Python function on the ``__wrapped__`` chain that starts at *candidate*.
+
+    ``__wrapped__`` is looked up statically, so objects with custom attribute
+    lookups are not triggered (a function's own ``__dict__`` is read directly,
+    which is what ``functools.update_wrapper`` writes and is much cheaper). The
+    walk stops at a cycle or at the end of the chain; a function that wraps a
+    builtin keeps its own code.
+    """
+    function = candidate if isinstance(candidate, types.FunctionType) else None
+    seen = {id(candidate)}
+    current = candidate
+    while True:
+        if isinstance(current, types.FunctionType):
+            wrapped = current.__dict__.get('__wrapped__')
+        else:
+            wrapped = inspect.getattr_static(current, '__wrapped__', None)
+        if wrapped is None or id(wrapped) in seen:
+            return function
+        seen.add(id(wrapped))
+        current = wrapped
+        if isinstance(current, types.FunctionType):
+            function = current
 
 
 def _owner_class(candidate: object, function: types.FunctionType) -> type | None:
@@ -291,54 +328,138 @@ def _owner_class(candidate: object, function: types.FunctionType) -> type | None
     return owner
 
 
-def _imported_packages(code: types.CodeType) -> set[str]:
-    """Return external system packages imported by absolute imports in *code*."""
-    detected: set[str] = set()
-    instructions = list(dis.get_instructions(code))
-    for index, instruction in enumerate(instructions):
-        if instruction.opname != 'IMPORT_NAME':
-            continue
-        # The import level is the constant pushed two instructions earlier;
-        # level > 0 means a relative import, which never names an installed package.
-        level = instructions[index - 2].argval if index >= 2 else 0  # noqa: PLR2004
-        top_level = _top_level_package(str(instruction.argval))
-        if level == 0 and top_level in EXTERNAL_SYSTEM_PACKAGES:
-            detected.add(top_level)
-    return detected
-
-
-def _global_names(code: types.CodeType) -> set[str]:
-    """Return the global names *code* loads."""
-    return {
-        str(instruction.argval)
-        for instruction in dis.get_instructions(code)
-        if instruction.opname in {'LOAD_GLOBAL', 'LOAD_NAME'}
-    }
-
-
+_GLOBAL_LOADS = frozenset({'LOAD_GLOBAL', 'LOAD_NAME'})
 _SINGLE_LOCAL_LOADS = frozenset({'LOAD_FAST', 'LOAD_FAST_CHECK', 'LOAD_FAST_BORROW', 'LOAD_DEREF'})
 _PAIRED_LOCAL_LOADS = frozenset({'LOAD_FAST_LOAD_FAST', 'LOAD_FAST_BORROW_LOAD_FAST_BORROW'})
 _ATTRIBUTE_LOADS = frozenset({'LOAD_ATTR', 'LOAD_METHOD'})
+# Functions that import the module named by their first argument, and the instructions that load one.
+_IMPORT_FUNCTIONS = frozenset({'importorskip', 'import_module', '__import__'})
+_CALLABLE_LOADS = _GLOBAL_LOADS | _SINGLE_LOCAL_LOADS | _ATTRIBUTE_LOADS
+# Instructions that may sit between loading a callable and loading its first argument (3.11-3.14).
+_CALL_PREAMBLE = frozenset({'PUSH_NULL', 'NOP', 'EXTENDED_ARG', 'CACHE'})
 
 
-def _attributes_of_local(code: types.CodeType, local_name: str) -> set[str]:
-    """Return the attribute names *code* loads directly from the local *local_name* (e.g. ``self.x``)."""
-    names: set[str] = set()
-    previous: dis.Instruction | None = None
-    for instruction in dis.get_instructions(code):
-        if previous is not None and instruction.opname in _ATTRIBUTE_LOADS:
-            loaded = previous.argval
-            if previous.opname in _PAIRED_LOCAL_LOADS and isinstance(loaded, tuple):
-                loaded = loaded[-1]
-            if previous.opname in _SINGLE_LOCAL_LOADS | _PAIRED_LOCAL_LOADS and loaded == local_name:
-                names.add(str(instruction.argval))
-        previous = instruction
-    return names
+class _CodeFacts(NamedTuple):
+    """What one disassembly of a code object tells the scan; it depends on the code object only."""
+
+    packages: frozenset[str]
+    """External system packages the code imports, by statement or by an import function with a literal name."""
+    global_names: frozenset[str]
+    """Global names the code loads."""
+    local_attributes: frozenset[tuple[str, str]]
+    """(local name, attribute) pairs for attributes loaded directly from a local, e.g. ('self', 'helper')."""
+    nested: tuple[types.CodeType, ...]
+    """Code objects nested in the code (inner functions, lambdas, comprehensions)."""
 
 
-def _nested_code(code: types.CodeType) -> list[types.CodeType]:
-    """Return code objects nested in *code* (inner functions, lambdas, comprehensions)."""
-    return [const for const in code.co_consts if isinstance(const, types.CodeType)]
+# Facts per live code object, keyed by id() so a lookup does not hash the code object.
+# The weak reference drops the entry when the code object is freed, and tells a reused id apart.
+_CODE_FACTS: dict[int, tuple[weakref.ref[types.CodeType], _CodeFacts]] = {}
+
+
+def _code_facts(code: types.CodeType) -> _CodeFacts:
+    """Return the facts of *code*, disassembling it only the first time it is seen.
+
+    The facts depend on nothing but the code object, which is immutable, so they
+    stay valid for as long as it lives. What the names in the code are bound to
+    can change between tests and is looked up again on every scan.
+    """
+    key = id(code)
+    entry = _CODE_FACTS.get(key)
+    if entry is not None and entry[0]() is code:
+        return entry[1]
+    facts = _read_code(code)
+    _CODE_FACTS[key] = (weakref.ref(code, functools.partial(_forget_code, key)), facts)
+    return facts
+
+
+def _forget_code(key: int, reference: weakref.ref[types.CodeType]) -> None:
+    """Drop the cached facts of a freed code object, unless its id already holds a newer entry."""
+    entry = _CODE_FACTS.get(key)
+    if entry is not None and entry[0] is reference:
+        del _CODE_FACTS[key]
+
+
+def _read_code(code: types.CodeType) -> _CodeFacts:
+    """Disassemble *code* once and collect everything the scan reads from it."""
+    instructions = list(dis.get_instructions(code))
+    packages: set[str] = set()
+    global_names: set[str] = set()
+    local_attributes: set[tuple[str, str]] = set()
+    for index, instruction in enumerate(instructions):
+        opname = instruction.opname
+        if opname == 'IMPORT_NAME':
+            # The import level is the constant pushed two instructions earlier;
+            # level > 0 means a relative import, which never names an installed package.
+            level = instructions[index - 2].argval if index >= 2 else 0  # noqa: PLR2004
+            if level == 0:
+                packages.add(_top_level_package(str(instruction.argval)))
+        elif opname in _GLOBAL_LOADS:
+            global_names.add(str(instruction.argval))
+        if opname in _ATTRIBUTE_LOADS and index:
+            local = _loaded_local(instructions[index - 1])
+            if local is not None:
+                local_attributes.add((local, str(instruction.argval)))
+        if opname in _CALLABLE_LOADS and instruction.argval in _IMPORT_FUNCTIONS:
+            module_name = _literal_first_argument(instructions, index + 1)
+            if module_name is not None:
+                packages.add(_top_level_package(module_name))
+    return _CodeFacts(
+        packages=frozenset(packages & EXTERNAL_SYSTEM_PACKAGES),
+        global_names=frozenset(global_names),
+        local_attributes=frozenset(local_attributes),
+        nested=tuple(const for const in code.co_consts if isinstance(const, types.CodeType)),
+    )
+
+
+def _loaded_local(instruction: dis.Instruction) -> str | None:
+    """Return the local *instruction* pushes last, if it loads a local (e.g. ``self``)."""
+    loaded = instruction.argval
+    if instruction.opname in _PAIRED_LOCAL_LOADS and isinstance(loaded, tuple):
+        loaded = loaded[-1]
+    if instruction.opname in _SINGLE_LOCAL_LOADS | _PAIRED_LOCAL_LOADS and isinstance(loaded, str):
+        return loaded
+    return None
+
+
+def _literal_first_argument(instructions: list[dis.Instruction], start: int) -> str | None:
+    """Return the string constant loaded next from *start* on, skipping call set-up, if the next load is one.
+
+    Called right after an import function is loaded, this is the literal module
+    name in ``pytest.importorskip('docker')`` or ``importlib.import_module(name='docker')``.
+    A relative name (``'.docker'``) has the top-level package '', which matches nothing.
+    In an assertion pytest has rewritten, each operand is first stored in an
+    ``@py_assert`` temporary, so those stores are skipped as well.
+    """
+    loads = (
+        instruction
+        for instruction in itertools.islice(instructions, start, None)
+        if instruction.opname not in _CALL_PREAMBLE and not _stores_assertion_temporary(instruction)
+    )
+    instruction = next(loads, None)
+    if instruction is not None and instruction.opname == 'LOAD_CONST' and isinstance(instruction.argval, str):
+        return instruction.argval
+    return None
+
+
+def _stores_assertion_temporary(instruction: dis.Instruction) -> bool:
+    """Return whether *instruction* stores one of the ``@py_assert`` locals of pytest's assertion rewriting."""
+    return (
+        instruction.opname == 'STORE_FAST'
+        and isinstance(instruction.argval, str)
+        and instruction.argval.startswith('@py_assert')
+    )
+
+
+def _closure_values(function: types.FunctionType) -> list[object]:
+    """Return the values held in *function*'s closure cells, skipping empty cells."""
+    values: list[object] = []
+    for cell in function.__closure__ or ():
+        try:
+            values.append(cell.cell_contents)
+        except ValueError:
+            continue
+    return values
 
 
 def _packages_used_by(callables: tuple[object, ...]) -> set[str]:
@@ -346,18 +467,31 @@ def _packages_used_by(callables: tuple[object, ...]) -> set[str]:
 
     Best-effort static inspection, not complete detection. Each function's
     bytecode (including nested functions and lambdas) is scanned for imports of
-    external system packages and for global names bound to external system
-    modules, classes, functions or objects. The scan follows:
+    external system packages, for calls of ``importorskip``/``import_module``/
+    ``__import__`` with a literal package name, and for global names bound to
+    external system modules, classes, functions or objects. The scan follows:
 
     - functions, classes and instances of classes defined in the same module
-      as the code that references them (every method of such a class is scanned);
+      as the code that references them (every method of such a class, and of
+      its base classes defined in that module, is scanned);
+    - functions decorated with ``functools.wraps``, ``functools.lru_cache`` or
+      ``functools.cache``, and ``functools.cached_property`` getters;
+    - functions held in a function's closure, wherever they are defined (pytest
+      runs ``setup_method``, ``setup_class``, ``setup_module``, ``setup_function``,
+      their teardowns and unittest's ``setUpClass`` through generated fixtures that
+      close over them);
     - attributes the code reads from its own ``self``/``cls`` argument, such as
       ``self.helper()`` in a test class, looked up on the owning class.
 
-    It does not follow helpers imported from other modules, objects passed in
-    as arguments, attributes of other objects, or code reached through
-    ``getattr``/``eval``. Library code outside the function's own module is not
-    followed.
+    It does not follow helpers or base classes imported from other modules,
+    objects passed in as arguments, attributes of other objects, decorators that
+    do not set ``__wrapped__`` (such as ``functools.partial``), import functions
+    called with a computed name, or code reached through ``getattr``/``eval``.
+    Library code outside the function's own module is not followed.
+
+    Each code object is disassembled once per process (see ``_code_facts``). The
+    global and attribute lookups are repeated on every call, because what those
+    names are bound to can change between tests.
     """
     detected: set[str] = set()
     pending: list[tuple[types.FunctionType, type | None]] = []
@@ -368,28 +502,70 @@ def _packages_used_by(callables: tuple[object, ...]) -> set[str]:
     seen: set[int] = set()
     while pending:
         function, owner = pending.pop()
-        if id(function) in seen:
-            continue
-        seen.add(id(function))
-        code = function.__code__
-        self_name = code.co_varnames[0] if owner is not None and code.co_argcount else None
-        namespace = function.__globals__
-        codes = [code]
-        while codes:
-            current = codes.pop()
-            codes.extend(_nested_code(current))
-            detected |= _imported_packages(current)
-            values = [namespace[name] for name in _global_names(current) if name in namespace]
-            for value in values:
-                package = _external_package_of(value)
-                if package is not None:
-                    detected.add(package)
-                else:
-                    detected |= _follow_local(value, namespace, pending)
-            if owner is not None and self_name is not None:
-                for attribute in _attributes_of_local(current, self_name):
+        if id(function) not in seen:
+            seen.add(id(function))
+            detected |= _scan_function(function, owner, pending)
+    return detected
+
+
+def _scan_function(
+    function: types.FunctionType,
+    owner: type | None,
+    pending: list[tuple[types.FunctionType, type | None]],
+) -> set[str]:
+    """Return the external system packages one function uses directly, queueing the code it reaches."""
+    detected: set[str] = set()
+    code = function.__code__
+    self_name = code.co_varnames[0] if owner is not None and code.co_argcount else None
+    namespace = function.__globals__
+    for value in _closure_values(function):
+        detected |= _follow_closure_value(value, namespace, pending)
+    codes = [code]
+    while codes:
+        facts = _code_facts(codes.pop())
+        codes.extend(facts.nested)
+        detected |= facts.packages
+        for name in facts.global_names:
+            if name in namespace:
+                detected |= _follow_reference(namespace[name], namespace, pending)
+        if owner is not None and self_name is not None:
+            for local, attribute in facts.local_attributes:
+                if local == self_name:
                     detected |= _scan_member(inspect.getattr_static(owner, attribute, None), owner, pending)
     return detected
+
+
+def _follow_reference(
+    value: object,
+    namespace: dict[str, object],
+    pending: list[tuple[types.FunctionType, type | None]],
+) -> set[str]:
+    """Report the external system package *value* belongs to, or queue the same-module code behind it."""
+    package = _external_package_of(value)
+    if package is not None:
+        return {package}
+    return _follow_local(value, namespace, pending)
+
+
+def _follow_closure_value(
+    value: object,
+    namespace: dict[str, object],
+    pending: list[tuple[types.FunctionType, type | None]],
+) -> set[str]:
+    """Like ``_follow_reference``, but a function held in a closure is queued wherever it is defined.
+
+    A closure holds the very function its code calls, so following it does not
+    wander into unrelated library code the way following any global name would.
+    """
+    package = _external_package_of(value)
+    if package is not None:
+        return {package}
+    if not isinstance(value, (type, types.ModuleType)):
+        function = _as_function(value)
+        if function is not None:
+            pending.append((function, _owner_class(value, function)))
+            return set()
+    return _follow_local(value, namespace, pending)
 
 
 def _scan_member(member: object, owner: type, pending: list[tuple[types.FunctionType, type | None]]) -> set[str]:
@@ -409,21 +585,27 @@ def _follow_local(
 ) -> set[str]:
     """Queue the code behind *value* when it is defined in the module owning *namespace*.
 
-    A plain function is queued as is. A class, or an instance of a class,
-    defined in that module has every method queued (with the class as the
-    owner of ``self``), and class attributes bound to external system objects
-    are reported. Returns the external system packages found directly.
+    A plain or decorated function is queued as is. A class, or an instance of
+    a class, defined in that module has every method queued (with the class as
+    the owner of ``self``), including the methods of its base classes defined in
+    that module, and class attributes bound to external system objects are
+    reported. Returns the external system packages found directly.
     """
-    if not isinstance(value, (type, types.FunctionType, types.MethodType, types.ModuleType)):
-        value = type(value)
-    if isinstance(value, type):
-        if value.__module__ != namespace.get('__name__'):
+    if isinstance(value, types.ModuleType):
+        return set()
+    if not isinstance(value, type):
+        function = _as_function(value)
+        if function is not None:
+            if function.__globals__ is namespace:
+                pending.append((function, _owner_class(value, function)))
             return set()
-        detected: set[str] = set()
-        for member in vars(value).values():
-            detected |= _scan_member(member, value, pending)
-        return detected
-    function = _as_function(value)
-    if function is not None and function.__globals__ is namespace:
-        pending.append((function, _owner_class(value, function)))
-    return set()
+        value = type(value)
+    module_name = namespace.get('__name__')
+    if value.__module__ != module_name:
+        return set()
+    detected: set[str] = set()
+    for klass in value.__mro__:
+        if klass.__module__ == module_name:
+            for member in vars(klass).values():
+                detected |= _scan_member(member, value, pending)
+    return detected

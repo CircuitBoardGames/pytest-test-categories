@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from collections import defaultdict
 from contextlib import ExitStack
 from importlib.metadata import version
@@ -1159,9 +1160,13 @@ def _external_systems_callables(item: pytest.Item) -> tuple[object, ...]:
     Test modules and conftest files import docker/testcontainers at collection
     time, and fixtures run before the detector activates, so a sys.modules
     snapshot never sees those imports. The detector instead inspects the code
-    the test ran: the test function itself and every fixture the test used
+    the test ran: the test function itself, every fixture the test used
     (static, autouse and conftest fixtures, and fixtures requested through
-    ``request.getfixturevalue()``). Call this after the test body ran.
+    ``request.getfixturevalue()``), and for a unittest ``TestCase`` the
+    ``setUp``/``tearDown`` methods unittest calls itself. pytest runs xunit-style
+    ``setup_method``/``setup_class``/``setup_module``/``setup_function`` (and unittest's
+    ``setUpClass``) through generated fixtures that close over them, which the
+    detector follows. Call this after the test body ran.
 
     Args:
         item: The test item that ran.
@@ -1183,7 +1188,20 @@ def _external_systems_callables(item: pytest.Item) -> tuple[object, ...]:
         while index > 0 and name in chain[index].argnames:
             index -= 1
             functions.append(chain[index].func)
+    functions.extend(_unittest_hooks(item))
     return tuple(functions)
+
+
+# Run by unittest inside TestCase.run(), around the test method: not fixtures, so not in _fixture_defs
+_UNITTEST_HOOKS = ('setUp', 'tearDown', 'asyncSetUp', 'asyncTearDown')
+
+
+def _unittest_hooks(item: pytest.Function) -> list[object]:
+    """Return the per-test hooks unittest runs for *item*, bound to its instance, when it is a TestCase test."""
+    test_case = getattr(sys.modules.get('unittest'), 'TestCase', None)
+    if test_case is None or not isinstance(item.instance, test_case):
+        return []
+    return [hook for name in _UNITTEST_HOOKS if (hook := getattr(item.instance, name, None)) is not None]
 
 
 def _safe_deactivate_external_systems(detector: ExternalSystemsDetector) -> None:
