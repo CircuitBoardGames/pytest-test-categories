@@ -27,19 +27,23 @@ from typing import (
     Final,
 )
 
+from pytest_test_categories.distribution.config import DEFAULT_DISTRIBUTION_CONFIG
+
 if TYPE_CHECKING:
-    from pytest_test_categories.distribution.stats import TestPercentages
+    from pytest_test_categories.distribution.config import DistributionConfig
+    from pytest_test_categories.distribution.stats import (
+        DistributionRange,
+        TestPercentages,
+    )
 
-# Distribution thresholds for status messages
-MAX_LARGE_XLARGE_PCT: Final[float] = 8.0
-MIN_SMALL_PCT: Final[float] = 75.0
-MAX_MEDIUM_PCT: Final[float] = 20.0
-CRITICAL_SMALL_PCT: Final[float] = 50.0  # Threshold for severe warning
+# Small tests this many percentage points below the small range's minimum are a severe shortfall,
+# reported ahead of a medium overshoot (50% with the default 75-85% small range).
+CRITICAL_SMALL_SHORTFALL_PCT: Final[float] = 25.0
 
-# Status message templates
+# Status message templates. The {target} ranges come from the session's DistributionConfig.
 LARGE_XLARGE_WARNING: Final[str] = """\
     Status: Warning! Distribution needs improvement:
-      Large/XLarge tests are {large_xlarge_percentage:.0f}% of the suite (target: 2-8%)
+      Large/XLarge tests are {large_xlarge_percentage:.0f}% of the suite (target: {target})
       This indicates too many complex tests. Consider:
       • Breaking large tests into smaller focused tests
       • Moving test setup into fixtures
@@ -48,7 +52,7 @@ LARGE_XLARGE_WARNING: Final[str] = """\
 
 CRITICAL_SMALL_WARNING: Final[str] = """\
     Status: Warning! Distribution needs improvement:
-      Small tests are only {small:.2f}% of the suite (target: 75-85%)
+      Small tests are only {small:.2f}% of the suite (target: {target})
       This indicates tests may be too complex. Consider:
       • Breaking down medium tests into smaller units
       • Testing more specific behaviors individually
@@ -57,7 +61,7 @@ CRITICAL_SMALL_WARNING: Final[str] = """\
 
 MEDIUM_WARNING: Final[str] = """\
     Status: Warning! Distribution needs improvement:
-      Medium tests are {medium:.2f}% of the suite (target: 10-20%)
+      Medium tests are {medium:.2f}% of the suite (target: {target})
       This suggests test complexity is creeping up. Consider:
       • Identifying shared setup that could be simplified
       • Looking for tests that could be split into smaller units
@@ -66,7 +70,7 @@ MEDIUM_WARNING: Final[str] = """\
 
 MODERATE_SMALL_WARNING: Final[str] = """\
     Status: Warning! Distribution needs improvement:
-      Small tests are only {small:.2f}% of the suite (target: 75-85%)
+      Small tests are only {small:.2f}% of the suite (target: {target})
       This indicates tests may be too complex. Consider:
       • Breaking down medium tests into smaller units
       • Testing more specific behaviors individually
@@ -127,22 +131,44 @@ def format_distribution_row(size: str, count: int, percentage: float) -> str:
     return row_format.format(size, count, pluralize_test(count), percentage)
 
 
-def get_status_message(percentages: TestPercentages) -> list[str]:
+def format_target_range(distribution_range: DistributionRange) -> str:
+    """Format a distribution range as the status message shows it.
+
+    Example:
+        >>> from pytest_test_categories.distribution.stats import DistributionRange
+        >>> format_target_range(DistributionRange(target=80.0, tolerance=5.0))
+        '75-85%'
+        >>> format_target_range(DistributionRange(target=72.5, tolerance=5.0))
+        '67.5-77.5%'
+
+    """
+    return f'{distribution_range.min_value:g}-{distribution_range.max_value:g}%'
+
+
+def get_status_message(
+    percentages: TestPercentages,
+    config: DistributionConfig | None = None,
+) -> list[str]:
     """Get the status message based on distribution percentages.
 
     This is a pure function that determines which status message to display
     based on the distribution percentages. It prioritizes the most severe
     deviation from target distribution.
 
-    The priority order is:
-    1. Large/XLarge percentage too high (>8%)
-    2. Small percentage critically low (<50%)
-    3. Medium percentage too high (>20%)
-    4. Small percentage moderately low (<75%)
+    The ranges and thresholds come from config, the session's DistributionConfig
+    that distribution validation and the JSON report use. The priority order,
+    with the default ranges in brackets, is:
+    1. Large/XLarge percentage above its range (>8%)
+    2. Small percentage critically low: more than CRITICAL_SMALL_SHORTFALL_PCT
+       points below its range (<50%)
+    3. Medium percentage above its range (>20%)
+    4. Small percentage below its range (<75%)
     5. All good (success message)
 
     Args:
         percentages: The current test distribution percentages.
+        config: The distribution targets and tolerances. Defaults to
+            DEFAULT_DISTRIBUTION_CONFIG.
 
     Returns:
         List of message lines to display (suitable for join or iteration).
@@ -155,23 +181,34 @@ def get_status_message(percentages: TestPercentages) -> list[str]:
         True
 
     """
+    effective_config = DEFAULT_DISTRIBUTION_CONFIG if config is None else config
+    small_range = effective_config.get_small_range()
+    medium_range = effective_config.get_medium_range()
+    large_xlarge_range = effective_config.get_large_xlarge_range()
     large_xlarge_percentage = percentages.large + percentages.xlarge
 
     # Check for most severe issues first
-    if large_xlarge_percentage > MAX_LARGE_XLARGE_PCT:
-        return LARGE_XLARGE_WARNING.format(large_xlarge_percentage=large_xlarge_percentage).splitlines()
+    if large_xlarge_percentage > large_xlarge_range.max_value:
+        return LARGE_XLARGE_WARNING.format(
+            large_xlarge_percentage=large_xlarge_percentage,
+            target=format_target_range(large_xlarge_range),
+        ).splitlines()
 
-    # If small tests are way below target (>25% below minimum), that's the primary issue
-    if percentages.small < CRITICAL_SMALL_PCT:
-        return CRITICAL_SMALL_WARNING.format(small=percentages.small).splitlines()
+    # If small tests are way below target (>25 points below minimum), that's the primary issue
+    if percentages.small < small_range.min_value - CRITICAL_SMALL_SHORTFALL_PCT:
+        return CRITICAL_SMALL_WARNING.format(
+            small=percentages.small, target=format_target_range(small_range)
+        ).splitlines()
 
     # If medium tests are significantly over target or small tests moderately under, report the worse deviation
-    small_deviation = MIN_SMALL_PCT - percentages.small if percentages.small < MIN_SMALL_PCT else 0
-    medium_deviation = percentages.medium - MAX_MEDIUM_PCT if percentages.medium > MAX_MEDIUM_PCT else 0
+    small_deviation = small_range.min_value - percentages.small if percentages.small < small_range.min_value else 0
+    medium_deviation = percentages.medium - medium_range.max_value if percentages.medium > medium_range.max_value else 0
 
     if medium_deviation > small_deviation:
-        return MEDIUM_WARNING.format(medium=percentages.medium).splitlines()
+        return MEDIUM_WARNING.format(medium=percentages.medium, target=format_target_range(medium_range)).splitlines()
     if small_deviation > 0:
-        return MODERATE_SMALL_WARNING.format(small=percentages.small).splitlines()
+        return MODERATE_SMALL_WARNING.format(
+            small=percentages.small, target=format_target_range(small_range)
+        ).splitlines()
 
     return SUCCESS_MESSAGE.splitlines()

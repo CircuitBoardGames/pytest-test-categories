@@ -33,6 +33,7 @@ from pytest_test_categories.formatting import (
 from pytest_test_categories.reporting import TestSizeReport
 
 if TYPE_CHECKING:
+    from pytest_test_categories.distribution.config import DistributionConfig
     from pytest_test_categories.distribution.stats import DistributionStats
     from pytest_test_categories.types import (
         OutputWriterPort,
@@ -138,15 +139,19 @@ class TestReportingService:
         self,
         stats: DistributionStats,
         writer: OutputWriterPort,
+        config: DistributionConfig | None = None,
     ) -> None:
         """Write the distribution summary to the terminal.
 
         This outputs the distribution table and status message through the
-        provided output writer port.
+        provided output writer port. The status message judges the distribution
+        against config, the session's DistributionConfig.
 
         Args:
             stats: The distribution statistics to display.
             writer: Port for writing terminal output.
+            config: The distribution targets and tolerances. Defaults to
+                DEFAULT_DISTRIBUTION_CONFIG.
 
         Example:
             >>> from tests._fixtures.output_writer import StringBufferWriter
@@ -176,7 +181,7 @@ class TestReportingService:
 
         # Write status message
         writer.write_line('')
-        for line in get_status_message(percentages):
+        for line in get_status_message(percentages, config):
             writer.write_line(line)
 
         writer.write_separator(sep='=')

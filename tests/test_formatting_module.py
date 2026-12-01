@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 
 from pytest_test_categories import formatting
+from pytest_test_categories.distribution.config import DistributionConfig
 from pytest_test_categories.distribution.stats import TestPercentages
 
 
@@ -211,3 +212,71 @@ class DescribeGetStatusMessage:
         message = ' '.join(lines)
         # Both deviations are 0, so success message
         assert 'Great job!' in message
+
+
+@pytest.mark.small
+class DescribeGetStatusMessageWithConfiguredTargets:
+    """The status block takes its ranges and thresholds from the session's DistributionConfig.
+
+    Ranges with targets 70/20/10 and the default tolerances: small 65-75%, medium 15-25%,
+    large/xlarge 7-13%.
+    """
+
+    CONFIG = DistributionConfig(small_target=70.0, medium_target=20.0, large_target=10.0)
+
+    def it_reports_success_for_a_distribution_on_the_configured_targets(self) -> None:
+        """10% large/xlarge is over the default 8% ceiling but on the configured target."""
+        percentages = TestPercentages(small=70.0, medium=20.0, large=10.0, xlarge=0.0)
+
+        message = ' '.join(formatting.get_status_message(percentages, self.CONFIG))
+
+        assert 'Great job!' in message
+
+    def it_names_the_configured_large_xlarge_range(self) -> None:
+        """The large/xlarge warning shows the configured range, not 2-8%."""
+        percentages = TestPercentages(small=50.0, medium=20.0, large=20.0, xlarge=10.0)
+
+        message = ' '.join(formatting.get_status_message(percentages, self.CONFIG))
+
+        assert 'Large/XLarge tests are 30% of the suite (target: 7-13%)' in message
+
+    def it_names_the_configured_medium_range(self) -> None:
+        """45% small is critical against the default 75% floor, but not 25 points under the configured 65%."""
+        percentages = TestPercentages(small=45.0, medium=47.0, large=8.0, xlarge=0.0)
+
+        message = ' '.join(formatting.get_status_message(percentages, self.CONFIG))
+
+        assert 'Medium tests are 47.00% of the suite (target: 15-25%)' in message
+
+    def it_names_the_configured_small_range(self) -> None:
+        """The small warning shows the configured range, not 75-85%."""
+        percentages = TestPercentages(small=60.0, medium=28.0, large=12.0, xlarge=0.0)
+
+        message = ' '.join(formatting.get_status_message(percentages, self.CONFIG))
+
+        assert 'Small tests are only 60.00% of the suite (target: 65-75%)' in message
+
+    def it_applies_the_configured_tolerance(self) -> None:
+        """A 10-point small tolerance widens the small range to 70-90%."""
+        percentages = TestPercentages(small=72.0, medium=20.0, large=8.0, xlarge=0.0)
+
+        message = ' '.join(formatting.get_status_message(percentages, DistributionConfig(small_tolerance=10.0)))
+
+        assert 'Great job!' in message
+
+    def it_keeps_fractional_range_bounds(self) -> None:
+        """A fractional target is not rounded away in the range it names."""
+        config = DistributionConfig(small_target=72.5, medium_target=20.0, large_target=7.5)
+        percentages = TestPercentages(small=60.0, medium=30.0, large=10.0, xlarge=0.0)
+
+        message = ' '.join(formatting.get_status_message(percentages, config))
+
+        assert 'Small tests are only 60.00% of the suite (target: 67.5-77.5%)' in message
+
+    def it_uses_the_default_ranges_without_a_config(self) -> None:
+        """No config means the default 80/15/5 targets, as before."""
+        percentages = TestPercentages(small=70.0, medium=20.0, large=10.0, xlarge=0.0)
+
+        message = ' '.join(formatting.get_status_message(percentages))
+
+        assert 'Large/XLarge tests are 10% of the suite (target: 2-8%)' in message

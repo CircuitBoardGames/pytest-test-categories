@@ -601,10 +601,11 @@ def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
     session_state = config_adapter.get_plugin_state()
     stats = config_adapter.get_distribution_stats()
 
-    # Write distribution summary through the port interface
+    # Write distribution summary through the port interface, against the session's configured targets
     writer = TerminalReporterAdapter(terminalreporter)
     reporting_service = TestReportingService()
-    reporting_service.write_distribution_summary(stats, writer)
+    distribution_config = cast('DistributionConfig | None', session_state.distribution_config)
+    reporting_service.write_distribution_summary(stats, writer, distribution_config)
 
     # Write hermeticity violation summary if any violations occurred
     violation_tracker = cast('ViolationTracker', session_state.violation_tracker)

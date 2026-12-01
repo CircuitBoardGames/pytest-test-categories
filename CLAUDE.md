@@ -270,7 +270,7 @@ The coverage target is stored in `coverage_target.txt` (currently 100.0).
 - Only validates timing for tests in 'call' phase (not setup/teardown)
 
 **Distribution Warnings**
-- Critical thresholds: <50% small tests, >8% large/xlarge, >20% medium
+- The terminal status block judges the distribution against the session's `DistributionConfig` (configured targets and tolerance), like validation and the JSON report. With the defaults its thresholds are: <50% small tests (25 points below the small range), >8% large/xlarge, >20% medium
 - Provides actionable guidance for improving distribution
 - Status message prioritizes most severe deviation
 

@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    import pytest
+import pytest
 
 
 class DescribeReportOutput:
@@ -317,3 +314,93 @@ class DescribeReportOutput:
                 '*Moving complex setup into fixtures or helpers*',
             ]
         )
+
+
+@pytest.mark.medium
+class DescribeReportOutputWithConfiguredTargets:
+    """The terminal status block uses the configured targets, as validation and the JSON report do."""
+
+    TEST_FILE = """
+        import pytest
+
+        @pytest.mark.small
+        def test_small_one():
+            assert True
+
+        @pytest.mark.small
+        def test_small_two():
+            assert True
+
+        @pytest.mark.medium
+        def test_medium():
+            assert True
+
+        @pytest.mark.xlarge
+        def test_xlarge():
+            assert True
+        """
+
+    def it_reports_success_on_cli_configured_targets(self, pytester: pytest.Pytester) -> None:
+        """A 50/25/25 suite is on the configured 50/25/25 targets, though 25% large/xlarge is over 8%."""
+        pytester.makepyfile(test_example=self.TEST_FILE)
+
+        result = pytester.runpytest(
+            '--test-categories-small-target=50',
+            '--test-categories-medium-target=25',
+            '--test-categories-large-target=25',
+        )
+
+        result.assert_outcomes(passed=4)
+        result.stdout.fnmatch_lines(['*Status: Great job! Your test distribution is on track.*'])
+        result.stdout.no_fnmatch_line('*target: 2-8%*')
+
+    def it_names_the_cli_configured_range_and_tolerance(self, pytester: pytest.Pytester) -> None:
+        """The warning names the range the configured target and tolerance give: 25 +/- 2."""
+        pytester.makepyfile(
+            test_example="""
+            import pytest
+
+            @pytest.mark.small
+            def test_small():
+                assert True
+
+            @pytest.mark.medium
+            def test_medium():
+                assert True
+
+            @pytest.mark.xlarge
+            def test_xlarge_one():
+                assert True
+
+            @pytest.mark.xlarge
+            def test_xlarge_two():
+                assert True
+            """
+        )
+
+        result = pytester.runpytest(
+            '--test-categories-small-target=50',
+            '--test-categories-medium-target=25',
+            '--test-categories-large-target=25',
+            '--test-categories-tolerance=2',
+        )
+
+        result.assert_outcomes(passed=4)
+        result.stdout.fnmatch_lines(['*Large/XLarge tests are 50% of the suite (target: 23-27%)*'])
+
+    def it_names_the_ini_configured_range(self, pytester: pytest.Pytester) -> None:
+        """The ini targets reach the terminal block too: small 60 +/- 5."""
+        pytester.makepyfile(test_example=self.TEST_FILE)
+        pytester.makeini(
+            """
+            [pytest]
+            test_categories_small_target = 60
+            test_categories_medium_target = 15
+            test_categories_large_target = 25
+            """
+        )
+
+        result = pytester.runpytest()
+
+        result.assert_outcomes(passed=4)
+        result.stdout.fnmatch_lines(['*Small tests are only 50.00% of the suite (target: 55-65%)*'])

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 
+from pytest_test_categories.distribution.config import DistributionConfig
 from pytest_test_categories.distribution.stats import DistributionStats
 from pytest_test_categories.reporting import TestSizeReport
 from pytest_test_categories.services.test_reporting import TestReportingService
@@ -237,6 +238,25 @@ class DescribeWriteDistributionSummary:
         output = writer.get_output()
         # Should contain success message
         assert any('Great job!' in line for line in output)
+
+    def it_writes_the_status_against_the_configured_targets(self) -> None:
+        """The status names the range of the DistributionConfig it is given, not the default 2-8%."""
+        service = TestReportingService()
+        writer = StringBufferWriter()
+        stats = DistributionStats.update_counts(
+            {
+                TestSize.SMALL: 50,
+                TestSize.MEDIUM: 20,
+                TestSize.LARGE: 20,
+                TestSize.XLARGE: 10,
+            }
+        )
+        config = DistributionConfig(small_target=70.0, medium_target=20.0, large_target=10.0)
+
+        service.write_distribution_summary(stats, writer, config)
+
+        output = writer.get_output()
+        assert any('Large/XLarge tests are 30% of the suite (target: 7-13%)' in line for line in output)
 
     def it_writes_closing_separator(self) -> None:
         """Write closing separator at the end."""
