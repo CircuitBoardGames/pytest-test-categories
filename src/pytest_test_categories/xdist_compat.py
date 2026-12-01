@@ -96,22 +96,31 @@ def serialize_distribution_counts(counts: TestCounts) -> dict[str, int]:
     }
 
 
-def deserialize_distribution_counts(data: dict[str, int]) -> dict[str, int]:
+def _count_or_zero(value: object) -> int:
+    """Return a worker's count if it is a non-negative int, else 0 (bool is not a count)."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return 0
+
+
+def deserialize_distribution_counts(data: object) -> dict[str, int]:
     """Deserialize distribution counts from worker output.
 
+    The payload crosses a process boundary, so it is validated the way merge_report_data validates
+    its payload: a payload that is not a dict counts as no tests, and a count that is not a
+    non-negative int is zeroed while the valid counts next to it are kept. An exception here would
+    escape the controller's pytest_testnodedown hook, and TestCounts rejects negative counts.
+
     Args:
-        data: The serialized counts dict.
+        data: The serialized counts dict, as produced by serialize_distribution_counts.
 
     Returns:
-        A dict suitable for creating TestCounts.
+        A dict of non-negative ints, one per size, suitable for creating TestCounts.
 
     """
-    return {
-        'small': data.get('small', 0),
-        'medium': data.get('medium', 0),
-        'large': data.get('large', 0),
-        'xlarge': data.get('xlarge', 0),
-    }
+    if not isinstance(data, dict):
+        data = {}
+    return {size: _count_or_zero(data.get(size, 0)) for size in ('small', 'medium', 'large', 'xlarge')}
 
 
 def serialize_report_data(report: TestSizeReport) -> dict[str, object]:

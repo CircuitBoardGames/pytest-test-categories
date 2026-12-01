@@ -6,14 +6,22 @@ including worker detection, serialization, and data merging.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
 
-from pytest_test_categories.distribution.stats import TestCounts
+from pytest_test_categories.distribution.stats import (
+    DistributionStats,
+    TestCounts,
+)
+from pytest_test_categories.plugin import pytest_testnodedown
 from pytest_test_categories.reporting import TestSizeReport
-from pytest_test_categories.types import TestSize
 from pytest_test_categories.suggestion import ResourceType, SuggestionCollector
+from pytest_test_categories.types import (
+    PluginState,
+    TestSize,
+)
 from pytest_test_categories.xdist_compat import (
     WORKEROUTPUT_DISTRIBUTION_KEY,
     WORKEROUTPUT_REPORT_KEY,
@@ -163,6 +171,86 @@ class DescribeDistributionCountsSerialization:
         result = deserialize_distribution_counts(data)
 
         assert result == {'small': 10, 'medium': 0, 'large': 0, 'xlarge': 0}
+
+
+@pytest.mark.small
+class DescribeDistributionCountsWithMalformedPayload:
+    """A malformed worker distribution payload is zeroed, never raised into pytest_testnodedown.
+
+    deserialize_distribution_counts used to call data.get() on whatever the worker sent and pass the
+    values on to TestCounts: a payload that was not a dict raised AttributeError in the controller's
+    hook, and a non-integer or negative count reached TestCounts, which coerced it or raised.
+    """
+
+    @pytest.mark.parametrize(
+        'payload',
+        [
+            pytest.param(['not', 'a', 'dict'], id='list'),
+            pytest.param('small=10', id='string'),
+            pytest.param(10, id='int'),
+            pytest.param(None, id='none'),
+        ],
+    )
+    def it_zeroes_a_payload_that_is_not_a_dict(self, payload: object) -> None:
+        """A non-dict payload counts as no tests instead of raising AttributeError."""
+        result = deserialize_distribution_counts(payload)
+
+        assert result == {'small': 0, 'medium': 0, 'large': 0, 'xlarge': 0}
+
+    @pytest.mark.parametrize(
+        'bad_count',
+        [
+            pytest.param('5', id='numeric-string'),
+            pytest.param('many', id='string'),
+            pytest.param(2.5, id='fractional-float'),
+            pytest.param(3.0, id='integral-float'),
+            pytest.param(True, id='bool'),
+            pytest.param(None, id='none'),
+            pytest.param([1], id='list'),
+            pytest.param(-1, id='negative'),
+        ],
+    )
+    def it_zeroes_a_count_that_is_not_a_non_negative_integer(self, bad_count: object) -> None:
+        """Only the bad count is zeroed; the valid counts next to it are kept."""
+        payload = {'small': 10, 'medium': bad_count, 'large': 2, 'xlarge': 1}
+
+        result = deserialize_distribution_counts(payload)
+
+        assert result == {'small': 10, 'medium': 0, 'large': 2, 'xlarge': 1}
+
+    def it_ignores_unknown_keys(self) -> None:
+        """Keys other than the four sizes are not passed on to TestCounts."""
+        result = deserialize_distribution_counts({'small': 3, 'huge': 7})
+
+        assert result == {'small': 3, 'medium': 0, 'large': 0, 'xlarge': 0}
+
+
+@pytest.mark.small
+class DescribeTestnodedownWithMalformedDistributionPayload:
+    """The controller hook survives a malformed distribution payload and keeps aggregating."""
+
+    @staticmethod
+    def _node(config: SimpleNamespace, distribution: object) -> SimpleNamespace:
+        return SimpleNamespace(config=config, workeroutput={WORKEROUTPUT_DISTRIBUTION_KEY: distribution})
+
+    def it_takes_the_next_worker_counts_after_a_malformed_payload(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A non-dict payload neither raises nor blocks the next worker's valid counts."""
+        monkeypatch.delenv(XDIST_WORKER_ENV, raising=False)
+        config = SimpleNamespace(_test_categories_state=PluginState(), distribution_stats=DistributionStats())
+
+        pytest_testnodedown(self._node(config, ['not', 'a', 'dict']), None)
+        pytest_testnodedown(self._node(config, {'small': 8, 'medium': 2, 'large': 0, 'xlarge': 0}), None)
+
+        assert config.distribution_stats.counts == TestCounts(small=8, medium=2, large=0, xlarge=0)
+
+    def it_zeroes_a_negative_count_instead_of_raising(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A negative count used to reach TestCounts and raise a ValidationError in the hook."""
+        monkeypatch.delenv(XDIST_WORKER_ENV, raising=False)
+        config = SimpleNamespace(_test_categories_state=PluginState(), distribution_stats=DistributionStats())
+
+        pytest_testnodedown(self._node(config, {'small': 8, 'medium': -3, 'large': 'x', 'xlarge': 1}), None)
+
+        assert config.distribution_stats.counts == TestCounts(small=8, medium=0, large=0, xlarge=1)
 
 
 @pytest.mark.small
