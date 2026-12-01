@@ -50,8 +50,8 @@ class DescribeCiPythonVersions:
             script = '\n'.join(jobs[version])
             assert '--python ${{ matrix.python }}' in script
             assert all(test_file in script for test_file in BYTECODE_TESTS)
-            assert 'sys.version_info[:2]' in script  # the job checks which interpreter it was given
-            assert '|| true' not in script
+            assert 'assert v == "${{ matrix.python }}"' in script  # the job checks which interpreter it was given
+            assert '||' not in script
         for job in yaml.safe_load(WORKFLOW.read_text())['jobs'].values():
             if 'matrix' in job.get('strategy', {}):
                 assert not any('continue-on-error' in part for part in (job, *job['steps']))

@@ -299,6 +299,18 @@ class _CallsSuperInSetup:
         return fake_docker
 
 
+class _NamesItsOwnClass:
+    def setup_method(self) -> None:
+        super(_NamesItsOwnClass, self).__init__()  # noqa: UP008 - the old spelling loads the class by name
+
+    def calls_its_static_helper(self) -> object:
+        return _NamesItsOwnClass.static_helper()
+
+    @staticmethod
+    def static_helper() -> object:
+        return fake_docker
+
+
 def _imports_with_import_module() -> None:
     importlib.import_module('testcontainers.postgres')
 
@@ -894,7 +906,7 @@ class DescribeExternalSystemsDetectorCodeInspection:
         """Regression tests for #37: decorated helpers, inherited methods, closures and import functions."""
         # An import function call counts only for a package that is loaded
         monkeypatch.setitem(sys.modules, 'docker', fake_docker)
-        monkeypatch.setitem(sys.modules, 'testcontainers', ModuleType('testcontainers'))
+        monkeypatch.setitem(sys.modules, 'testcontainers.postgres', ModuleType('testcontainers.postgres'))
 
         assert _detect(test_callable) == expected
 
@@ -907,6 +919,7 @@ class DescribeExternalSystemsDetectorCodeInspection:
             pytest.param(_imports_a_computed_name, id='import-module-computed-name'),
             pytest.param(_mentions_docker_without_importing_it, id='package-name-as-plain-string'),
             pytest.param(_CallsSuperInSetup.setup_method, id='class-cell-of-super'),
+            pytest.param(_closing_over(_CallsSuperInSetup), id='closure-holding-a-class'),
         ],
     )
     def it_ignores_closures_and_strings_that_import_nothing__control(self, test_callable: object) -> None:
@@ -924,8 +937,16 @@ class DescribeExternalSystemsDetectorCodeInspection:
         PASSES ON BASE: the old scan did not read import-function arguments at all.
         """
         monkeypatch.delitem(sys.modules, 'docker', raising=False)
+        # the package is loaded and the submodule the call names is not: importorskip skips there too
+        monkeypatch.setitem(sys.modules, 'testcontainers', ModuleType('testcontainers'))
+        monkeypatch.delitem(sys.modules, 'testcontainers.postgres', raising=False)
 
-        assert _detect(_imports_with_importorskip) == set()
+        assert _detect(_imports_with_importorskip, _imports_with_import_module) == set()
+
+    def it_follows_only_what_a_method_reads_from_its_own_class(self) -> None:
+        """``super(Cls, self)`` in a hook does not put every method of the class behind every test of it."""
+        assert _detect(_NamesItsOwnClass.setup_method) == set()
+        assert _detect(_NamesItsOwnClass.calls_its_static_helper) == {'docker'}
 
     def it_detects_packages_used_by_fixture_functions(self) -> None:
         """A fixture function using a container is reported for the test."""

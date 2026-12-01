@@ -345,11 +345,13 @@ class _CodeFacts(NamedTuple):
     packages: frozenset[str]
     """External system packages the code imports by statement."""
     called_imports: frozenset[str]
-    """External system packages named by a literal in an import function call; they count only once loaded."""
+    """Modules of external system packages named by a literal in an import function call; one counts once loaded."""
     global_names: frozenset[str]
     """Global names the code loads."""
     local_attributes: frozenset[tuple[str, str]]
     """(local name, attribute) pairs for attributes loaded directly from a local, e.g. ('self', 'helper')."""
+    global_attributes: frozenset[tuple[str, str]]
+    """(global name, attribute) pairs for attributes loaded directly from a global, e.g. ('Helper', 'build')."""
     nested: tuple[types.CodeType, ...]
     """Code objects nested in the code (inner functions, lambdas, comprehensions)."""
 
@@ -389,6 +391,7 @@ def _read_code(code: types.CodeType) -> _CodeFacts:
     called_imports: set[str] = set()
     global_names: set[str] = set()
     local_attributes: set[tuple[str, str]] = set()
+    global_attributes: set[tuple[str, str]] = set()
     for index, instruction in enumerate(instructions):
         opname = instruction.opname
         if opname == 'IMPORT_NAME':
@@ -403,15 +406,20 @@ def _read_code(code: types.CodeType) -> _CodeFacts:
             local = _loaded_local(instructions[index - 1])
             if local is not None:
                 local_attributes.add((local, str(instruction.argval)))
+            elif instructions[index - 1].opname in _GLOBAL_LOADS:
+                global_attributes.add((str(instructions[index - 1].argval), str(instruction.argval)))
         if opname in _CALLABLE_LOADS and instruction.argval in _IMPORT_FUNCTIONS:
             module_name = _literal_first_argument(instructions, index + 1)
             if module_name is not None:
-                called_imports.add(_top_level_package(module_name))
+                called_imports.add(module_name)
     return _CodeFacts(
         packages=frozenset(packages & EXTERNAL_SYSTEM_PACKAGES),
-        called_imports=frozenset(called_imports & EXTERNAL_SYSTEM_PACKAGES),
+        called_imports=frozenset(
+            name for name in called_imports if _top_level_package(name) in EXTERNAL_SYSTEM_PACKAGES
+        ),
         global_names=frozenset(global_names),
         local_attributes=frozenset(local_attributes),
+        global_attributes=frozenset(global_attributes),
         nested=tuple(const for const in code.co_consts if isinstance(const, types.CodeType)),
     )
 
@@ -477,16 +485,9 @@ def _stores_assertion_temporary(instruction: dis.Instruction) -> bool:
 
 
 def _closure_values(function: types.FunctionType) -> list[object]:
-    """Return the values held in *function*'s closure cells, skipping empty cells and ``__class__``.
-
-    A method that calls ``super()`` closes over its own class in a cell named
-    ``__class__``. Following it would scan every method of that class for every
-    test in it, whether or not the test runs them.
-    """
+    """Return the values held in *function*'s closure cells, skipping empty cells."""
     values: list[object] = []
-    for name, cell in zip(function.__code__.co_freevars, function.__closure__ or (), strict=True):
-        if name == '__class__':
-            continue
+    for cell in function.__closure__ or ():
         try:
             values.append(cell.cell_contents)
         except ValueError:
@@ -517,8 +518,9 @@ def _packages_used_by(callables: tuple[object, ...]) -> set[str]:
 
     It does not follow helpers or base classes imported from other modules,
     objects passed in as arguments, attributes of other objects, decorators that
-    do not set ``__wrapped__`` (such as ``functools.partial``), import functions
-    called with a computed name, or code reached through ``getattr``/``eval``.
+    do not set ``__wrapped__`` (such as ``functools.partial``), classes held in a
+    closure, import functions called with a computed name or, inside an assertion,
+    by a local name, or code reached through ``getattr``/``eval``.
     Library code outside the function's own module is not followed.
 
     Each code object is disassembled once per process (see ``_code_facts``). The
@@ -557,16 +559,46 @@ def _scan_function(
         facts = _code_facts(codes.pop())
         codes.extend(facts.nested)
         detected |= facts.packages
-        # importorskip('docker') skips the test where docker is not installed: that test used nothing
-        detected |= {package for package in facts.called_imports if package in sys.modules}
+        # importorskip('testcontainers.postgres') skips the test where that module is missing: it used nothing
+        detected |= {_top_level_package(name) for name in facts.called_imports if name in sys.modules}
         for name in facts.global_names:
-            if name in namespace:
-                detected |= _follow_reference(namespace[name], namespace, pending)
+            detected |= _follow_global(name, facts, owner, namespace, pending)
         if owner is not None and self_name is not None:
             for local, attribute in facts.local_attributes:
                 if local == self_name:
                     detected |= _scan_member(inspect.getattr_static(owner, attribute, None), owner, pending)
     return detected
+
+
+def _follow_global(
+    name: str,
+    facts: _CodeFacts,
+    owner: type | None,
+    namespace: dict[str, object],
+    pending: list[tuple[types.FunctionType, type | None]],
+) -> set[str]:
+    """Follow the global *name* a method or function loads.
+
+    ``super(Cls, self)`` and ``Cls.helper()`` name the method's own class (or a
+    base of it in the same module): only what the code reads from that class is
+    followed, not every method, or one test's Docker use would be reported for
+    every test of the class.
+    """
+    value = namespace.get(name)
+    if (
+        owner is not None
+        and isinstance(value, type)
+        and issubclass(owner, value)
+        and value.__module__ == namespace.get('__name__')
+    ):
+        detected: set[str] = set()
+        for global_name, attribute in facts.global_attributes:
+            if global_name == name:
+                detected |= _scan_member(inspect.getattr_static(value, attribute, None), owner, pending)
+        return detected
+    if name in namespace:
+        return _follow_reference(value, namespace, pending)
+    return set()
 
 
 def _follow_reference(
@@ -590,11 +622,16 @@ def _follow_closure_value(
 
     A closure holds the very function its code calls, so following it does not
     wander into unrelated library code the way following any global name would.
+    A class held in a closure is not followed: a method that calls ``super()``
+    closes over its own class (the ``__class__`` cell), and scanning that class
+    would report one test's Docker use for every test in it.
     """
     package = _external_package_of(value)
     if package is not None:
         return {package}
-    if not isinstance(value, (type, types.ModuleType)):
+    if isinstance(value, type):
+        return set()
+    if not isinstance(value, types.ModuleType):
         function = _as_function(value)
         if function is not None:
             pending.append((function, _owner_class(value, function)))
