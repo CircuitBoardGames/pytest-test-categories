@@ -27,6 +27,7 @@ import gc
 import importlib
 import json
 import sys
+from importlib import import_module
 from types import ModuleType
 from typing import TYPE_CHECKING
 
@@ -283,6 +284,19 @@ def _imports_with_importorskip() -> None:
 def _asserts_importorskip() -> None:
     # This module is a test module, so pytest rewrites this assert and stores each operand in a temporary first
     assert pytest.importorskip('docker') is not None
+
+
+def _asserts_bare_import_module() -> None:
+    # Called by a bare name, the rewritten assert stores the argument before it loads the function
+    assert import_module('docker') is not None
+
+
+class _CallsSuperInSetup:
+    def setup_method(self) -> None:
+        super().__init__()  # super() closes over the class in a hidden __class__ cell
+
+    def uses_docker(self) -> object:
+        return fake_docker
 
 
 def _imports_with_import_module() -> None:
@@ -867,14 +881,21 @@ class DescribeExternalSystemsDetectorCodeInspection:
             pytest.param(_closing_over(_XunitStyleTestClass.setup_method), {'docker'}, id='closure-setup-method'),
             pytest.param(_imports_with_importorskip, {'docker'}, id='importorskip'),
             pytest.param(_asserts_importorskip, {'docker'}, id='importorskip-in-rewritten-assert'),
+            pytest.param(_asserts_bare_import_module, {'docker'}, id='bare-import-module-in-rewritten-assert'),
             pytest.param(_imports_with_import_module, {'testcontainers'}, id='import-module'),
             pytest.param(_imports_with_import_module_keyword, {'docker'}, id='import-module-keyword'),
             pytest.param(_imports_with_local_import_module, {'docker'}, id='local-import-module'),
             pytest.param(_imports_with_dunder_import, {'docker'}, id='dunder-import'),
         ],
     )
-    def it_detects_code_the_first_code_scan_missed(self, test_callable: object, expected: set[str]) -> None:
+    def it_detects_code_the_first_code_scan_missed(
+        self, monkeypatch: pytest.MonkeyPatch, test_callable: object, expected: set[str]
+    ) -> None:
         """Regression tests for #37: decorated helpers, inherited methods, closures and import functions."""
+        # An import function call counts only for a package that is loaded
+        monkeypatch.setitem(sys.modules, 'docker', fake_docker)
+        monkeypatch.setitem(sys.modules, 'testcontainers', ModuleType('testcontainers'))
+
         assert _detect(test_callable) == expected
 
     @pytest.mark.parametrize(
@@ -885,6 +906,7 @@ class DescribeExternalSystemsDetectorCodeInspection:
             pytest.param(_imports_with_a_relative_name, id='import-module-relative-name'),
             pytest.param(_imports_a_computed_name, id='import-module-computed-name'),
             pytest.param(_mentions_docker_without_importing_it, id='package-name-as-plain-string'),
+            pytest.param(_CallsSuperInSetup.setup_method, id='class-cell-of-super'),
         ],
     )
     def it_ignores_closures_and_strings_that_import_nothing__control(self, test_callable: object) -> None:
@@ -893,6 +915,17 @@ class DescribeExternalSystemsDetectorCodeInspection:
         PASSES ON BASE: the old scan read neither closures nor import-function arguments, so it reported nothing.
         """
         assert _detect(test_callable) == set()
+
+    def it_ignores_an_import_call_for_a_package_that_is_not_loaded__control(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``importorskip('docker')`` without docker installed skips the test, which then used no external system.
+
+        PASSES ON BASE: the old scan did not read import-function arguments at all.
+        """
+        monkeypatch.delitem(sys.modules, 'docker', raising=False)
+
+        assert _detect(_imports_with_importorskip) == set()
 
     def it_detects_packages_used_by_fixture_functions(self) -> None:
         """A fixture function using a container is reported for the test."""

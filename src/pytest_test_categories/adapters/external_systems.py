@@ -343,7 +343,9 @@ class _CodeFacts(NamedTuple):
     """What one disassembly of a code object tells the scan; it depends on the code object only."""
 
     packages: frozenset[str]
-    """External system packages the code imports, by statement or by an import function with a literal name."""
+    """External system packages the code imports by statement."""
+    called_imports: frozenset[str]
+    """External system packages named by a literal in an import function call; they count only once loaded."""
     global_names: frozenset[str]
     """Global names the code loads."""
     local_attributes: frozenset[tuple[str, str]]
@@ -384,6 +386,7 @@ def _read_code(code: types.CodeType) -> _CodeFacts:
     """Disassemble *code* once and collect everything the scan reads from it."""
     instructions = list(dis.get_instructions(code))
     packages: set[str] = set()
+    called_imports: set[str] = set()
     global_names: set[str] = set()
     local_attributes: set[tuple[str, str]] = set()
     for index, instruction in enumerate(instructions):
@@ -403,9 +406,10 @@ def _read_code(code: types.CodeType) -> _CodeFacts:
         if opname in _CALLABLE_LOADS and instruction.argval in _IMPORT_FUNCTIONS:
             module_name = _literal_first_argument(instructions, index + 1)
             if module_name is not None:
-                packages.add(_top_level_package(module_name))
+                called_imports.add(_top_level_package(module_name))
     return _CodeFacts(
         packages=frozenset(packages & EXTERNAL_SYSTEM_PACKAGES),
+        called_imports=frozenset(called_imports & EXTERNAL_SYSTEM_PACKAGES),
         global_names=frozenset(global_names),
         local_attributes=frozenset(local_attributes),
         nested=tuple(const for const in code.co_consts if isinstance(const, types.CodeType)),
@@ -437,8 +441,29 @@ def _literal_first_argument(instructions: list[dis.Instruction], start: int) -> 
         if instruction.opname not in _CALL_PREAMBLE and not _stores_assertion_temporary(instruction)
     )
     instruction = next(loads, None)
+    if instruction is not None and _first_loaded_local(instruction).startswith('@py_assert'):
+        # `assert import_module('docker')`: the rewriter stored the argument before the function was loaded
+        instruction = _constant_stored_in(instructions, start, _first_loaded_local(instruction))
     if instruction is not None and instruction.opname == 'LOAD_CONST' and isinstance(instruction.argval, str):
         return instruction.argval
+    return None
+
+
+def _first_loaded_local(instruction: dis.Instruction) -> str:
+    """Return the local *instruction* pushes first, or '' if it does not load a local."""
+    loaded = instruction.argval
+    if instruction.opname in _PAIRED_LOCAL_LOADS and isinstance(loaded, tuple):
+        loaded = loaded[0]
+    if instruction.opname in _SINGLE_LOCAL_LOADS | _PAIRED_LOCAL_LOADS and isinstance(loaded, str):
+        return loaded
+    return ''
+
+
+def _constant_stored_in(instructions: list[dis.Instruction], before: int, temporary: str) -> dis.Instruction | None:
+    """Return the instruction whose value the last store to *temporary* ahead of *before* stored."""
+    for index in range(before - 1, 0, -1):
+        if instructions[index].opname == 'STORE_FAST' and instructions[index].argval == temporary:
+            return instructions[index - 1]
     return None
 
 
@@ -452,9 +477,16 @@ def _stores_assertion_temporary(instruction: dis.Instruction) -> bool:
 
 
 def _closure_values(function: types.FunctionType) -> list[object]:
-    """Return the values held in *function*'s closure cells, skipping empty cells."""
+    """Return the values held in *function*'s closure cells, skipping empty cells and ``__class__``.
+
+    A method that calls ``super()`` closes over its own class in a cell named
+    ``__class__``. Following it would scan every method of that class for every
+    test in it, whether or not the test runs them.
+    """
     values: list[object] = []
-    for cell in function.__closure__ or ():
+    for name, cell in zip(function.__code__.co_freevars, function.__closure__ or (), strict=True):
+        if name == '__class__':
+            continue
         try:
             values.append(cell.cell_contents)
         except ValueError:
@@ -468,7 +500,7 @@ def _packages_used_by(callables: tuple[object, ...]) -> set[str]:
     Best-effort static inspection, not complete detection. Each function's
     bytecode (including nested functions and lambdas) is scanned for imports of
     external system packages, for calls of ``importorskip``/``import_module``/
-    ``__import__`` with a literal package name, and for global names bound to
+    ``__import__`` with the literal name of a loaded package, and for global names bound to
     external system modules, classes, functions or objects. The scan follows:
 
     - functions, classes and instances of classes defined in the same module
@@ -525,6 +557,8 @@ def _scan_function(
         facts = _code_facts(codes.pop())
         codes.extend(facts.nested)
         detected |= facts.packages
+        # importorskip('docker') skips the test where docker is not installed: that test used nothing
+        detected |= {package for package in facts.called_imports if package in sys.modules}
         for name in facts.global_names:
             if name in namespace:
                 detected |= _follow_reference(namespace[name], namespace, pending)

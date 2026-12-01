@@ -43,3 +43,4 @@ docs/api/
 .ci-scope/
 .ci-venv/
 .ci-venv-*/
+.ci-uv-python/
