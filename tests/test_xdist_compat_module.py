@@ -219,7 +219,10 @@ class DescribeDistributionCountsWithMalformedPayload:
         assert result == {'small': 10, 'medium': 0, 'large': 2, 'xlarge': 1}
 
     def it_ignores_unknown_keys(self) -> None:
-        """Keys other than the four sizes are not passed on to TestCounts."""
+        """Keys other than the four sizes are not passed on to TestCounts.
+
+        PASSES ON BASE: a control. Unknown keys were already dropped; the new validation must not start passing them on.
+        """
         result = deserialize_distribution_counts({'small': 3, 'huge': 7})
 
         assert result == {'small': 3, 'medium': 0, 'large': 0, 'xlarge': 0}

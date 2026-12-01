@@ -289,7 +289,10 @@ class DescribeGetStatusMessageWithConfiguredTargets:
         assert 'Small tests are only 60.00% of the suite (target: 67.5-77.5%)' in message
 
     def it_uses_the_default_ranges_without_a_config(self) -> None:
-        """No config means the default 80/15/5 targets, as before."""
+        """No config means the default 80/15/5 targets, as before.
+
+        PASSES ON BASE: a control. It holds that a session with no configured targets sees what it saw before the change.
+        """
         percentages = TestPercentages(small=70.0, medium=20.0, large=10.0, xlarge=0.0)
 
         message = ' '.join(formatting.get_status_message(percentages))
