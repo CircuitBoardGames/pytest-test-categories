@@ -351,7 +351,7 @@ pytest.UsageError: [TC007] Test distribution does not meet targets: Small tests 
 
 | Condition | Severity |
 |-----------|----------|
-| Small tests < 50% | Critical - test pyramid inverted |
+| Small tests < 50% (with the default targets) | Critical - test pyramid inverted |
 | Medium tests > 20% | Warning |
 | Large/XLarge > 8% | Warning |
 

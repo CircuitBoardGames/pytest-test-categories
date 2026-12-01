@@ -248,6 +248,21 @@ class DescribeGetStatusMessageWithConfiguredTargets:
 
         assert 'Medium tests are 47.00% of the suite (target: 15-25%)' in message
 
+    def it_calls_a_share_critical_that_the_default_targets_would_not(self) -> None:
+        """58% small is over the default 50% critical line, but more than 25 points under a configured 85% floor."""
+        config = DistributionConfig(small_target=90.0, medium_target=5.0, large_target=5.0)
+        percentages = TestPercentages(small=58.0, medium=40.0, large=2.0, xlarge=0.0)
+
+        message = ' '.join(formatting.get_status_message(percentages, config))
+        default_message = ' '.join(formatting.get_status_message(percentages))
+
+        assert message == ' '.join(
+            formatting.CRITICAL_SMALL_WARNING.format(
+                small=58.0, target=formatting.format_target_range(config.get_small_range())
+            ).splitlines()
+        )
+        assert default_message != message
+
     def it_names_the_configured_small_range(self) -> None:
         """The small warning shows the configured range, not 75-85%."""
         percentages = TestPercentages(small=60.0, medium=28.0, large=12.0, xlarge=0.0)

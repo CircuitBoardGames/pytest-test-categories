@@ -196,7 +196,7 @@ The plugin validates that your test suite follows the recommended distribution:
 
 The plugin warns when distribution is severely out of balance:
 
-- **Small tests < 50%**: Critical warning - test pyramid is inverted
+- **Small tests < 50%** (with the default targets): Critical warning - test pyramid is inverted
 - **Medium tests > 20%**: Warning - too many medium tests
 - **Large/XLarge > 8%**: Warning - too many slow tests
 
