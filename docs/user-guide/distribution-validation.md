@@ -108,7 +108,11 @@ To bypass: pytest --test-categories-distribution-enforcement=off
 
 ## Critical Thresholds
 
-The plugin warns when distribution is severely imbalanced:
+The plugin warns when distribution is severely imbalanced. The thresholds below are for the default targets: the
+terminal status block takes its ranges from the configured targets and tolerance (`--test-categories-*-target`,
+`--test-categories-tolerance` or the matching ini settings), as validation and the JSON report do. It flags
+large/xlarge tests above their maximum, small tests more than 25 points below their minimum, medium tests above their
+maximum, and small tests below their minimum.
 
 ### Small Tests < 50%
 
