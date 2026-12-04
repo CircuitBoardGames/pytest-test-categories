@@ -825,6 +825,18 @@ async def _send_one_datagram_connected(address: tuple[str, int]) -> None:
         transport.close()
 
 
+async def _send_one_datagram_unconnected_remote(address: tuple[str, int]) -> None:
+    """Send one datagram on an endpoint made with remote_addr and allow_broadcast, which asyncio does not connect."""
+    loop = asyncio.get_running_loop()
+    transport, _ = await loop.create_datagram_endpoint(
+        asyncio.DatagramProtocol, remote_addr=address, allow_broadcast=True
+    )
+    try:
+        transport.sendto(b'x')
+    finally:
+        transport.close()
+
+
 @pytest.mark.medium
 class DescribeSocketPatchingNetworkBlockerAsyncioDatagrams:
     """An asyncio datagram transport's sendto() raises the violation in its caller (#43).
@@ -845,6 +857,29 @@ class DescribeSocketPatchingNetworkBlockerAsyncioDatagrams:
 
             with pytest.raises(NetworkAccessViolationError) as exc_info:
                 asyncio.run(_send_one_datagram(address))
+
+        finally:
+            blocker.reset()
+
+        assert (exc_info.value.host, exc_info.value.port) == address
+        with pytest.raises(BlockingIOError):
+            server.recv(16)
+
+    def it_raises_the_violation_for_a_remote_address_asyncio_did_not_connect_for_small_test(
+        self, udp_localhost_server: tuple[socket.socket, tuple[str, int]]
+    ) -> None:
+        """Verify sendto(data) on an endpoint made with remote_addr and allow_broadcast raises in the sender.
+
+        asyncio remembers that remote address without connecting the socket to it, so no connect() checked it.
+        """
+        server, address = udp_localhost_server
+        blocker = SocketPatchingNetworkBlocker()
+
+        try:
+            blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                asyncio.run(_send_one_datagram_unconnected_remote(address))
 
         finally:
             blocker.reset()

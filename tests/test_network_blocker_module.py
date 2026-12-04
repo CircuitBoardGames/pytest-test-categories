@@ -602,6 +602,15 @@ class DescribeSocketPatchingNetworkBlockerAfterDeactivation:
         assert after == before
 
 
+class _ShortLookingAddress(tuple):
+    """An address whose len() says 1. The real socket and resolver read the tuple itself, not this override."""
+
+    __slots__ = ()
+
+    def __len__(self) -> int:
+        return 1
+
+
 @contextmanager
 def _blocker_over_stubs(
     stubs: dict[str, object],
@@ -670,6 +679,23 @@ class DescribeSocketPatchingNetworkBlockerResolvers:
             pytest.raises(NetworkAccessViolationError) as exc_info,
         ):
             socket.getnameinfo(('93.184.216.34', 80), 0)
+
+        assert exc_info.value.host == '93.184.216.34'
+        real_getnameinfo.assert_not_called()
+
+    def it_reads_a_getnameinfo_sockaddr_with_tuples_own_methods__control(self, mocker: MockerFixture) -> None:
+        """Verify a tuple subclass that lies about its length is checked as the sockaddr getnameinfo() reads.
+
+        PASSES ON BASE: the base never asked a sockaddr its length. The first version of this change did,
+        took the subclass for an argument the resolver rejects and passed the call on unchecked.
+        """
+        real_getnameinfo = mocker.MagicMock()
+
+        with (
+            _blocker_over_stub('getnameinfo', real_getnameinfo, TestSize.MEDIUM),
+            pytest.raises(NetworkAccessViolationError) as exc_info,
+        ):
+            socket.getnameinfo(_ShortLookingAddress(('93.184.216.34', 80)), 0)
 
         assert exc_info.value.host == '93.184.216.34'
         real_getnameinfo.assert_not_called()
@@ -1377,13 +1403,6 @@ class DescribeSocketPatchingNetworkBlockerSendDestinations:
         the subclass instead refused the call under a made-up host ("AF_INET:(...)"), and, once malformed
         addresses were left to the real socket, let it through unchecked.
         """
-
-        class _ShortLookingAddress(tuple):
-            __slots__ = ()
-
-            def __len__(self) -> int:
-                return 1
-
         with _blocker_over_recording_socket(TestSize.SMALL):
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             with pytest.raises(NetworkAccessViolationError) as exc_info:

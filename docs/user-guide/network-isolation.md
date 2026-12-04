@@ -106,7 +106,8 @@ The following network entry points are intercepted:
   returns, selector and proactor loops) - the transport catches whatever its socket's `sendto()`
   raises, logs a fatal write error and closes itself, so the destination is checked in the
   transport's `sendto()` before that, and the violation is raised in the code that sent. A
-  transport made with `remote_addr` sends to the address `connect()` already checked
+  transport made with `remote_addr` sends to the address `connect()` already checked; with
+  `allow_broadcast=True` asyncio does not connect the socket, so that address is checked at each `sendto()`
 - `socket.getaddrinfo`, `gethostbyname`, `gethostbyname_ex`, `getnameinfo`, `gethostbyaddr`, `getfqdn` -
   name resolution. Small tests may call none of them; medium tests may resolve `localhost` or a
   loopback address only. `getfqdn()` with no name (or `''`, `'0.0.0.0'`, `'::'`) names the local

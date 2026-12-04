@@ -277,15 +277,20 @@ def _ssl_sendto_destination(
     return sock, (flags_or_addr if addr is None else addr)
 
 
-def _datagram_transport_destination(transport: object, data: object, addr: object = None) -> tuple[object, object]:
+def _datagram_transport_destination(transport: Any, data: object, addr: object = None) -> tuple[object, object]:  # noqa: ANN401
     """Return the socket and address an asyncio datagram transport's sendto(data, addr=None) sends to.
 
-    None when the transport has a remote address: it sends there, and connect() checked it when the
-    endpoint was made. None for data that is not bytes-like: sendto() raises TypeError for it.
+    A transport made with remote_addr sends there. asyncio connects its socket to that address, and
+    connect() checked it then, so None; but with allow_broadcast it only remembers the address and
+    nothing has checked it, so that address. None for data that is not bytes-like: sendto() raises
+    TypeError for it.
     """
-    if not isinstance(data, (bytes, bytearray, memoryview)) or getattr(transport, '_address', None):
+    if not isinstance(data, (bytes, bytearray, memoryview)):
         return None, None
-    return getattr(transport, '_sock', None), addr
+    remote = getattr(transport, '_address', None)
+    if remote and transport.get_extra_info('peername'):
+        return None, None
+    return getattr(transport, '_sock', None), remote or addr
 
 
 # The classes whose methods are patched, by the name each is recorded under.
@@ -378,9 +383,10 @@ def _resolver_rejects(resolver_name: str, first_arg: object) -> bool:
     if resolver_name == 'getnameinfo':
         return not (
             isinstance(first_arg, tuple)
-            and _MIN_IP_ADDRESS_LENGTH <= len(first_arg) <= _MAX_IP_ADDRESS_LENGTH[socket.AF_INET6]
-            and isinstance(first_arg[0], str)
-            and hasattr(type(first_arg[1]), '__index__')
+            # tuple's own methods, as the real resolver reads a sockaddr: see _is_malformed_ip_address.
+            and _MIN_IP_ADDRESS_LENGTH <= tuple.__len__(first_arg) <= _MAX_IP_ADDRESS_LENGTH[socket.AF_INET6]
+            and isinstance(tuple.__getitem__(first_arg, 0), str)
+            and hasattr(type(tuple.__getitem__(first_arg, 1)), '__index__')
         )
     return not isinstance(first_arg, _RESOLVER_HOST_TYPES[resolver_name])
 
@@ -407,7 +413,7 @@ def _resolver_host(resolver_name: str, first_arg: object) -> str:
         The host the call resolves.
 
     """
-    host = first_arg[0] if resolver_name == 'getnameinfo' else first_arg  # type: ignore[index]
+    host = tuple.__getitem__(first_arg, 0) if resolver_name == 'getnameinfo' else first_arg  # type: ignore[call-overload]
 
     if host is None:
         return 'localhost'
