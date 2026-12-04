@@ -363,11 +363,26 @@ class DescribeGetStatusMessageAgreesWithValidation:
             pytest.param(DistributionConfig(small_target=70.0, medium_target=20.0, large_target=10.0), id='70-20-10'),
             pytest.param(DistributionConfig(small_tolerance=10.0, large_tolerance=1.5), id='custom-tolerances'),
             pytest.param(DistributionConfig(small_target=72.5, medium_target=20.0, large_target=7.5), id='fractional'),
-            pytest.param(DistributionConfig(small_target=95.0, medium_target=5.0, large_target=0.0), id='floors-at-0__control'),
         ],
     )
     def it_says_on_track_exactly_where_validation_accepts(self, config: DistributionConfig) -> None:
         """Every suite at or one step either side of a range bound gets the same verdict from both."""
+        cases = _boundary_counts(config)
+
+        disagreements = [
+            counts for counts in cases if _says_on_track(counts, config) != _validation_accepts(counts, config)
+        ]
+
+        assert disagreements == []
+        assert any(_validation_accepts(counts, config) for counts in cases)
+
+    def it_agrees_where_the_ranges_floor_at_0__control(self) -> None:
+        """With 95/5/0 targets no added bound can be crossed, and the two still agree.
+
+        PASSES ON BASE: a control. The medium and large/xlarge minimums are 0 and the small maximum is 100,
+        so none of the three bounds the fix adds can fire; the agreement must hold there before and after.
+        """
+        config = DistributionConfig(small_target=95.0, medium_target=5.0, large_target=0.0)
         cases = _boundary_counts(config)
 
         disagreements = [
