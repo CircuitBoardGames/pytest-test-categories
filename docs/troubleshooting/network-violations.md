@@ -87,10 +87,10 @@ def test_get_user():
 
 ### 2. DNS Lookups
 
-**Symptom**: Connection to DNS server (port 53) or hostname resolution.
+**Symptom**: A name lookup through one of the socket module's resolvers.
 
 ```
-Attempted connection to: 8.8.8.8:53
+Attempted name lookup of example.com (socket.gethostbyname())
 ```
 
 **Cause**: Code performs DNS resolution before the connection is blocked:

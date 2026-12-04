@@ -140,7 +140,8 @@ class ConnectionAttempt(BaseModel, frozen=True):
 
     Attributes:
         host: The target hostname or IP address.
-        port: The target port number.
+        port: The target port number, or None for a destination without one (a name lookup,
+            a unix-domain socket path).
         test_nodeid: The pytest node ID of the test that made the attempt.
         allowed: Whether the connection was permitted.
 
@@ -155,7 +156,7 @@ class ConnectionAttempt(BaseModel, frozen=True):
     """
 
     host: str
-    port: int
+    port: int | None
     test_nodeid: str
     allowed: bool
 
@@ -286,7 +287,7 @@ class NetworkBlockerPort(BaseModel, ABC):
         """
 
     @require(lambda self: self.state == BlockerState.ACTIVE, 'Blocker must be ACTIVE to check connections')
-    def check_connection_allowed(self, host: str, port: int) -> bool:
+    def check_connection_allowed(self, host: str, port: int | None) -> bool:
         """Check if a connection to host:port is allowed.
 
         This method is called by the socket interception mechanism to
@@ -299,7 +300,7 @@ class NetworkBlockerPort(BaseModel, ABC):
 
         Args:
             host: The target hostname or IP address.
-            port: The target port number.
+            port: The target port number, or None for a destination without one (a name lookup).
 
         Returns:
             True if the connection is allowed, False if it should be blocked.
@@ -321,14 +322,14 @@ class NetworkBlockerPort(BaseModel, ABC):
         return self._do_check_connection_allowed(host, port)
 
     @abstractmethod
-    def _do_check_connection_allowed(self, host: str, port: int) -> bool:
+    def _do_check_connection_allowed(self, host: str, port: int | None) -> bool:
         """Determine if a connection to host:port is allowed.
 
         Subclasses implement this to determine if a connection is allowed.
 
         Args:
             host: The target hostname or IP address.
-            port: The target port number.
+            port: The target port number, or None for a destination without one.
 
         Returns:
             True if the connection is allowed, False if it should be blocked.
@@ -336,7 +337,7 @@ class NetworkBlockerPort(BaseModel, ABC):
         """
 
     @require(lambda self: self.state == BlockerState.ACTIVE, 'Blocker must be ACTIVE to handle violations')
-    def on_violation(self, host: str, port: int, test_nodeid: str) -> None:
+    def on_violation(self, host: str, port: int | None, test_nodeid: str) -> None:
         """Handle a network access violation.
 
         Called when a test attempts a connection that is not allowed
@@ -348,8 +349,9 @@ class NetworkBlockerPort(BaseModel, ABC):
         - OFF: Do nothing (should not be called in OFF mode)
 
         Args:
-            host: The attempted destination host.
-            port: The attempted destination port.
+            host: The attempted destination host, or the label of a non-IP address
+                (e.g. 'unix:/var/run/docker.sock').
+            port: The attempted destination port, or None for an address that has none.
             test_nodeid: The pytest node ID of the violating test.
 
         Raises:
@@ -365,14 +367,14 @@ class NetworkBlockerPort(BaseModel, ABC):
         self._do_on_violation(host, port, test_nodeid)
 
     @abstractmethod
-    def _do_on_violation(self, host: str, port: int, test_nodeid: str) -> None:
+    def _do_on_violation(self, host: str, port: int | None, test_nodeid: str) -> None:
         """Handle violations according to enforcement mode.
 
         Subclasses implement this to handle violations according to enforcement mode.
 
         Args:
-            host: The attempted destination host.
-            port: The attempted destination port.
+            host: The attempted destination host, or the label of a non-IP address.
+            port: The attempted destination port, or None for an address that has none.
             test_nodeid: The pytest node ID of the violating test.
 
         """

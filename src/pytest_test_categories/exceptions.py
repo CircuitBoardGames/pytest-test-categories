@@ -55,6 +55,7 @@ __all__ = [
     'SleepViolationError',
     'SubprocessViolationError',
     'describe_network_target',
+    'describe_network_violation',
 ]
 
 if TYPE_CHECKING:
@@ -80,6 +81,28 @@ def describe_network_target(host: str, port: int | None) -> str:
 
     """
     return host if port is None else f'{host}:{port}'
+
+
+def describe_network_violation(host: str, port: int | None, resolver: str | None = None) -> str:
+    """Say what a network violation attempted, as its message and its recorded details do.
+
+    Args:
+        host: The destination host, the label of a non-IP address, or the host a lookup named.
+        port: The destination port, or None for an address or a lookup that has no port.
+        resolver: The socket module resolver a name lookup was made through, or None for a connection.
+
+    Returns:
+        'Attempted name lookup of example.com (socket.getaddrinfo())' for a lookup, else
+        'Attempted network connection to ' and the target describe_network_target() renders.
+
+    """
+    if resolver is not None:
+        return f'Attempted name lookup of {host} (socket.{resolver}())'
+    return f'Attempted network connection to {describe_network_target(host, port)}'
+
+
+# Standard-library code that calls socket.getfqdn() itself, so a test building one makes a lookup it never wrote.
+_GETFQDN_CALLERS = 'http.server.HTTPServer, wsgiref.simple_server, smtplib.SMTP and email.utils.make_msgid()'
 
 
 class HermeticityViolationError(Exception):
@@ -145,8 +168,10 @@ class NetworkAccessViolationError(HermeticityViolationError):
 
     Attributes:
         host: The attempted destination host, or the label of a non-IP address
-            ('unix:/var/run/docker.sock', 'AF_NETLINK:(0, 0)').
-        port: The attempted destination port, or None for an address that has no port.
+            ('unix:/var/run/docker.sock', 'AF_NETLINK:(0, 0)'), or the host a name lookup named.
+        port: The attempted destination port, or None for an address or a lookup that has no port.
+        resolver: The socket module resolver a refused name lookup went through ('getaddrinfo',
+            'getfqdn', ...), or None for a connection or a send.
 
     """
 
@@ -156,26 +181,31 @@ class NetworkAccessViolationError(HermeticityViolationError):
         test_nodeid: str,
         host: str,
         port: int | None,
+        resolver: str | None = None,
     ) -> None:
         """Initialize a network access violation error.
 
         Args:
             test_size: The test's size category.
             test_nodeid: The pytest node ID of the violating test.
-            host: The attempted destination host, or the label of a non-IP address.
-            port: The attempted destination port, or None for an address that has no port.
+            host: The attempted destination host, the label of a non-IP address, or a looked-up host.
+            port: The attempted destination port, or None for an address or a lookup that has no port.
+            resolver: The socket module resolver of a name lookup, or None for a connection.
 
         """
         self.host = host
         self.port = port
+        self.resolver = resolver
 
-        if port is not None:
+        if resolver is not None:
+            remediation = self._get_lookup_remediation(test_size, resolver)
+        elif port is not None:
             remediation = self._get_remediation(test_size)
         elif host.startswith(UNIX_SOCKET_LABEL_PREFIX):
             remediation = self._get_unix_socket_remediation(test_size)
         else:
             remediation = self._get_other_family_remediation(test_size)
-        what_happened = f'Attempted network connection to {describe_network_target(host, port)}'
+        what_happened = describe_network_violation(host, port, resolver)
 
         super().__init__(
             test_size=test_size,
@@ -199,6 +229,31 @@ class NetworkAccessViolationError(HermeticityViolationError):
                 'Use localhost for the service (e.g., run a local mock server)',
                 'Mock the external service call',
                 'Change test category to @pytest.mark.large (if external network is required)',
+            ]
+        return []
+
+    @staticmethod
+    def _get_lookup_remediation(test_size: TestSize, resolver: str) -> list[str]:
+        """Get remediation suggestions for a name lookup, which reaches a resolver, not a peer."""
+        mock_it = f'Mock the lookup (e.g. mocker.patch("socket.{resolver}")) or the code that makes it'
+        callers = (
+            [f'{_GETFQDN_CALLERS} call socket.getfqdn() themselves, on the address or name they are given']
+            if resolver == 'getfqdn'
+            else []
+        )
+        if test_size == TestSize.SMALL:
+            return [
+                *callers,
+                mock_it,
+                'Use dependency injection to provide a fake in place of the code that resolves names',
+                'Change test category to @pytest.mark.medium (medium tests may resolve localhost and loopback IPs)',
+            ]
+        if test_size == TestSize.MEDIUM:
+            return [
+                *callers,
+                'Look up localhost or a loopback address only (e.g., run the service on localhost)',
+                mock_it,
+                'Change test category to @pytest.mark.large (if external name resolution is required)',
             ]
         return []
 

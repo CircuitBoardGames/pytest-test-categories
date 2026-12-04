@@ -101,16 +101,23 @@ The following network entry points are intercepted:
 - `socket.socket.sendto` / `sendmsg` with a destination address - a connectionless (for example
   `SOCK_DGRAM`) socket can send to an address without ever calling `connect()`, so that
   destination gets the same check `connect()` applies. asyncio sends through these methods, so
-  `loop.sock_sendto()` raises the violation too. A datagram transport's `sendto()` is blocked as
-  well and nothing is sent, but asyncio catches the error itself: it logs a fatal write error and
-  closes the transport, and the test body sees no exception
+  `loop.sock_sendto()` raises the violation too
+- asyncio's datagram transports' `sendto()` (the transport `loop.create_datagram_endpoint()`
+  returns, selector and proactor loops) - the transport catches whatever its socket's `sendto()`
+  raises, logs a fatal write error and closes itself, so the destination is checked in the
+  transport's `sendto()` before that, and the violation is raised in the code that sent. A
+  transport made with `remote_addr` sends to the address `connect()` already checked
 - `socket.getaddrinfo`, `gethostbyname`, `gethostbyname_ex`, `getnameinfo`, `gethostbyaddr`, `getfqdn` -
   name resolution. Small tests may call none of them; medium tests may resolve `localhost` or a
   loopback address only. `getfqdn()` with no name (or `''`, `'0.0.0.0'`, `'::'`) names the local
   host, so a medium test may call it (a bytes name is the local host only when empty: `b'0.0.0.0'`
   is looked up); note that `smtplib.SMTP`, `http.server.HTTPServer`, `wsgiref.simple_server` and
-  `email.utils.make_msgid()` call `getfqdn()` themselves
-- `ssl.SSLSocket.connect`, `connect_ex` and `sendto` - a socket wrapped with
+  `email.utils.make_msgid()` call `getfqdn()` themselves. A refused lookup is reported as one,
+  with no port: `Attempted name lookup of 127.0.0.1 (socket.getfqdn())`, which is what a small
+  test building `HTTPServer(('127.0.0.1', 0), handler)` gets. An argument the real resolver
+  refuses before it looks anything up (`getfqdn(None)`, `gethostbyname(123)`, a bytearray
+  host for `getaddrinfo()`) gets the resolver's own `TypeError` or `AttributeError` at every size
+- `ssl.SSLSocket._real_connect` (which `connect()` and `connect_ex()` call) and `sendto` - a socket wrapped with
   `SSLContext.wrap_socket()` and then connected. `SSLSocket` subclasses the socket class bound when
   `ssl` was imported, not the patched one, so these are patched on `SSLSocket` itself. `sendto()` is
   included because with `MSG_FASTOPEN` (TCP Fast Open, Linux) it connects an unconnected socket;
@@ -124,7 +131,7 @@ destination passed to `sendto()` and `sendmsg()`) is checked for every address f
 
 | Address | Small | Medium | Large/XLarge |
 |---------|-------|--------|--------------|
-| `AF_INET` / `AF_INET6` `(host, port)` | Blocked | Localhost only | Allowed |
+| `AF_INET` / `AF_INET6` `(host, port)` (host `str`, `bytes` or `bytearray`) | Blocked | Localhost only | Allowed |
 | `AF_UNIX` path (`str`/`bytes`) or abstract-namespace name | Blocked | Allowed (local IPC) | Allowed |
 | Any other family (`AF_PACKET`, `AF_NETLINK`, `AF_BLUETOOTH`, `AF_VSOCK`, ...) | Blocked | Blocked | Allowed |
 
@@ -134,6 +141,24 @@ is reported as a violation against `unix:/var/run/docker.sock`, and
 `socket.socket(AF_UNIX, SOCK_DGRAM).sendto(b'x', '/dev/log')` against `unix:/dev/log`. A non-IP
 address has no port, so none is shown, and the suggested fixes name the size that may use it.
 
+A bytes host is checked as the text it spells, as the real socket resolves it: a medium test may
+connect to `(b'127.0.0.1', port)`, and `(b'93.184.216.34', 443)` is reported as `93.184.216.34:443`.
+
+A call the real socket rejects with `TypeError` before it reaches the network is passed to it
+unchecked, so the caller gets that `TypeError` at every size, not a violation: an IP address that is
+not a tuple, has the wrong length, or has a host that is not `str`/`bytes`/`bytearray` or a port
+that is not an integer (`sendto(data, 0)`, `connect(('127.0.0.1',))`), an address passed by
+keyword to a plain socket, and missing or extra arguments.
+
+### Wrapper Lifetime
+
+Each wrapper checks only while the activation that installed it lasts. A wrapper a caller kept
+(`from socket import getaddrinfo` during a test), or a socket made during the test, delegates
+unchecked once the blocker is deactivated; it does not keep enforcing the size of a test that has
+ended. Nested blockers may be deactivated in any order: a blocker deactivated while another one
+patched over it leaves that patch, and its check, in place, and the attributes end up as they were
+before the first one activated.
+
 ### Not Intercepted
 
 - `send()`, `sendall()`, `sendfile()`, and `sendmsg()` without a destination address: these can
@@ -142,8 +167,11 @@ address has no port, so none is shown, and the suggested fixes name the size tha
   earlier (`from socket import socket` at import time): these are not instances of the patched
   socket class. `socket.socketpair()` and `socket.fromfd()` are covered, because the standard
   library builds them from the module's `socket` name. `ssl.SSLSocket` is such a class and is
-  covered (see above), but a subclass of it that overrides `connect()`, `connect_ex()` or
-  `sendto()` without calling `super()` is not.
+  covered (see above), but a subclass of it that overrides `_real_connect()` or `sendto()` (or
+  `connect()` or `connect_ex()` without calling `super()` or `_real_connect()`) is not.
+- Datagram transports of event loops other than asyncio's own (uvloop, for example): only
+  asyncio's selector and proactor transports are patched. Another loop's transport still sends
+  through a checked socket, so nothing is sent, but it may swallow the violation as asyncio's did.
 
 ### Connection Interception
 
@@ -153,6 +181,9 @@ When a test attempts to connect:
 2. It extracts the target host and port (or, for a non-IP address, the socket path or address)
 3. It checks if the connection is allowed based on test size and address family
 4. For violations, it either raises an exception (STRICT) or warns (WARN)
+
+A name lookup is checked the same way by host, and reported as a lookup: `Attempted name lookup of
+example.com (socket.getaddrinfo())`, with suggested fixes for the lookup rather than for an HTTP call.
 
 ## Enabling Network Isolation
 

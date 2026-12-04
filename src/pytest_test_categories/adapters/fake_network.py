@@ -28,7 +28,10 @@ from __future__ import annotations
 
 from pydantic import Field
 
-from pytest_test_categories.exceptions import NetworkAccessViolationError
+from pytest_test_categories.exceptions import (
+    NetworkAccessViolationError,
+    describe_network_target,
+)
 from pytest_test_categories.ports.network import (
     ConnectionAttempt,
     EnforcementMode,
@@ -92,7 +95,7 @@ class FakeNetworkBlocker(NetworkBlockerPort):
         """
         self.deactivate_count += 1
 
-    def _do_check_connection_allowed(self, host: str, port: int) -> bool:
+    def _do_check_connection_allowed(self, host: str, port: int | None) -> bool:
         """Check if connection is allowed and record the attempt.
 
         Returns whether connection would be allowed based on the test size:
@@ -102,7 +105,7 @@ class FakeNetworkBlocker(NetworkBlockerPort):
 
         Args:
             host: The target hostname or IP address.
-            port: The target port number.
+            port: The target port number, or None for a destination without one.
 
         Returns:
             True if the connection is allowed, False if it should be blocked.
@@ -146,7 +149,7 @@ class FakeNetworkBlocker(NetworkBlockerPort):
         # Large and XLarge tests can access any network
         return True
 
-    def _do_on_violation(self, host: str, port: int, test_nodeid: str) -> None:
+    def _do_on_violation(self, host: str, port: int | None, test_nodeid: str) -> None:
         """Handle a network access violation based on enforcement mode.
 
         Behavior:
@@ -155,8 +158,8 @@ class FakeNetworkBlocker(NetworkBlockerPort):
         - OFF: Do nothing
 
         Args:
-            host: The attempted destination host.
-            port: The attempted destination port.
+            host: The attempted destination host, or the label of a non-IP address.
+            port: The attempted destination port, or None for an address that has none.
             test_nodeid: The pytest node ID of the violating test.
 
         Raises:
@@ -173,7 +176,7 @@ class FakeNetworkBlocker(NetworkBlockerPort):
             )
 
         if self.current_enforcement_mode == EnforcementMode.WARN:
-            warning_msg = f'Network access violation: {host}:{port} in test {test_nodeid}'
+            warning_msg = f'Network access violation: {describe_network_target(host, port)} in test {test_nodeid}'
             self.warnings.append(warning_msg)
 
         # OFF mode: do nothing

@@ -231,6 +231,78 @@ class DescribeNetworkAccessViolationError:
         assert 'localhost' not in remediation
         assert '@pytest.mark.large' in remediation
 
+    def it_reports_a_name_lookup_as_one_without_a_port(self) -> None:
+        """Verify a resolver violation says a name was looked up, and through what, with no port (#43)."""
+        exc = NetworkAccessViolationError(
+            test_size=TestSize.SMALL,
+            test_nodeid='tests/test_api.py::test_fetch',
+            host='example.com',
+            port=None,
+            resolver='getaddrinfo',
+        )
+
+        assert exc.what_happened == 'Attempted name lookup of example.com (socket.getaddrinfo())'
+        assert exc.resolver == 'getaddrinfo'
+        assert 'example.com:' not in str(exc)
+
+    def it_gives_name_lookup_remediation_for_small_tests(self) -> None:
+        """Verify a small test's lookup is told to mock the lookup or move to medium, not to use HTTP mocks."""
+        exc = NetworkAccessViolationError(
+            test_size=TestSize.SMALL,
+            test_nodeid='tests/test_api.py::test_fetch',
+            host='example.com',
+            port=None,
+            resolver='gethostbyname',
+        )
+
+        remediation = ' '.join(exc.remediation)
+
+        assert 'socket.gethostbyname' in remediation
+        assert 'responses' not in remediation
+        assert '@pytest.mark.medium' in remediation
+
+    def it_gives_name_lookup_remediation_for_medium_tests(self) -> None:
+        """Verify a medium test's lookup is pointed at localhost lookups or large."""
+        exc = NetworkAccessViolationError(
+            test_size=TestSize.MEDIUM,
+            test_nodeid='tests/test_api.py::test_fetch',
+            host='example.com',
+            port=None,
+            resolver='getaddrinfo',
+        )
+
+        remediation = ' '.join(exc.remediation)
+
+        assert 'localhost' in remediation
+        assert '@pytest.mark.large' in remediation
+
+    def it_names_the_standard_library_callers_of_getfqdn(self) -> None:
+        """Verify a getfqdn() lookup says which standard-library classes make one themselves."""
+        exc = NetworkAccessViolationError(
+            test_size=TestSize.SMALL,
+            test_nodeid='tests/test_api.py::test_serve',
+            host='127.0.0.1',
+            port=None,
+            resolver='getfqdn',
+        )
+
+        remediation = ' '.join(exc.remediation)
+
+        assert 'http.server.HTTPServer' in remediation
+        assert 'smtplib.SMTP' in remediation
+
+    def it_gives_no_name_lookup_remediation_for_large_tests(self) -> None:
+        """Verify a large test, which may look anything up, is given no fixes, as for its connections."""
+        exc = NetworkAccessViolationError(
+            test_size=TestSize.LARGE,
+            test_nodeid='tests/test_api.py::test_fetch',
+            host='example.com',
+            port=None,
+            resolver='getaddrinfo',
+        )
+
+        assert exc.remediation == []
+
     def it_includes_documentation_link(self) -> None:
         """Verify exception message includes documentation link."""
         exc = NetworkAccessViolationError(

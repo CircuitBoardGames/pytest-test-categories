@@ -9,12 +9,17 @@ but do not require external network access.
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import socket
 import ssl
 import sys
 import tempfile
 import uuid
+from http.server import (
+    BaseHTTPRequestHandler,
+    HTTPServer,
+)
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -626,10 +631,27 @@ def tcp_localhost_listener() -> Iterator[tuple[socket.socket, tuple[str, int]]]:
         server.close()
 
 
-def _unconnected_ssl_socket() -> ssl.SSLSocket:
-    """Wrap a fresh TCP socket for TLS, as `ctx.wrap_socket(socket.socket())` does, without a handshake."""
+@pytest.fixture
+def unix_stream_listener() -> Iterator[tuple[socket.socket, str]]:
+    """Yield a listening, non-blocking AF_UNIX stream socket and its path, removed afterwards."""
+    # mkdtemp, not tmp_path: AF_UNIX paths are capped near 104 bytes, and tmp_path embeds the test name.
+    directory = tempfile.mkdtemp(prefix='ptc')
+    path = str(Path(directory) / 's.sock')
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(path)
+    server.listen()
+    server.settimeout(0)  # non-blocking: accept() with no pending connection raises BlockingIOError
+    try:
+        yield server, path
+    finally:
+        server.close()
+        shutil.rmtree(directory)
+
+
+def _unconnected_ssl_socket(family: int = socket.AF_INET) -> ssl.SSLSocket:
+    """Wrap a fresh stream socket for TLS, as `ctx.wrap_socket(socket.socket())` does, without a handshake."""
     return ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).wrap_socket(
-        socket.socket(socket.AF_INET, socket.SOCK_STREAM),
+        socket.socket(family, socket.SOCK_STREAM),
         server_hostname='localhost',
         do_handshake_on_connect=False,
     )
@@ -713,6 +735,210 @@ class DescribeSocketPatchingNetworkBlockerSSLSockets:
         server.settimeout(1.0)
         accepted, _ = server.accept()
         accepted.close()
+
+    @requires_af_unix
+    def it_blocks_a_wrapped_unix_socket_connecting_for_small_test(
+        self, unix_stream_listener: tuple[socket.socket, str]
+    ) -> None:
+        """Verify a small test cannot connect an AF_UNIX SSLSocket, and the violation names the path, with no port.
+
+        PASSES ON BASE: SSLSocket.connect() was checked by family there too; no test held it (#43).
+        """
+        server, path = unix_stream_listener
+        blocker = SocketPatchingNetworkBlocker()
+        sock = None
+
+        try:
+            blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+            sock = _unconnected_ssl_socket(socket.AF_UNIX)
+
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                sock.connect(path)
+
+            assert (exc_info.value.host, exc_info.value.port) == (f'unix:{path}', None)
+
+        finally:
+            blocker.reset()
+            if sock is not None:
+                sock.close()
+
+        with pytest.raises(BlockingIOError):
+            server.accept()
+
+    @requires_af_unix
+    def it_allows_a_wrapped_unix_socket_connecting_for_medium_test__control(
+        self, unix_stream_listener: tuple[socket.socket, str]
+    ) -> None:
+        """Verify a medium test may connect an AF_UNIX SSLSocket: local IPC.
+
+        PASSES ON BASE: no test held it (#43).
+        """
+        server, path = unix_stream_listener
+        blocker = SocketPatchingNetworkBlocker()
+        sock = None
+
+        try:
+            blocker.activate(TestSize.MEDIUM, EnforcementMode.STRICT)
+            sock = _unconnected_ssl_socket(socket.AF_UNIX)
+
+            sock.connect(path)
+
+            assert sock.getpeername() == path
+
+        finally:
+            blocker.reset()
+            if sock is not None:
+                sock.close()
+
+        server.settimeout(1.0)
+        accepted, _ = server.accept()
+        accepted.close()
+
+
+async def _send_one_datagram(address: tuple[str, int]) -> None:
+    """Open an unconnected UDP datagram endpoint on a fresh loop and send one datagram to address."""
+    loop = asyncio.get_running_loop()
+    transport, _ = await loop.create_datagram_endpoint(asyncio.DatagramProtocol, family=socket.AF_INET)
+    try:
+        transport.sendto(b'x', address)
+    finally:
+        transport.close()
+
+
+async def _send_text_as_a_datagram(address: tuple[str, int]) -> None:
+    """Send a str, which a datagram transport refuses with TypeError, to address."""
+    loop = asyncio.get_running_loop()
+    transport, _ = await loop.create_datagram_endpoint(asyncio.DatagramProtocol, family=socket.AF_INET)
+    try:
+        transport.sendto('x', address)  # type: ignore[arg-type]
+    finally:
+        transport.close()
+
+
+async def _send_one_datagram_connected(address: tuple[str, int]) -> None:
+    """Open a UDP datagram endpoint connected to address and send one datagram, naming no address."""
+    loop = asyncio.get_running_loop()
+    transport, _ = await loop.create_datagram_endpoint(asyncio.DatagramProtocol, remote_addr=address)
+    try:
+        transport.sendto(b'x')
+    finally:
+        transport.close()
+
+
+@pytest.mark.medium
+class DescribeSocketPatchingNetworkBlockerAsyncioDatagrams:
+    """An asyncio datagram transport's sendto() raises the violation in its caller (#43).
+
+    The transport catches what its socket's sendto() raises, logs a fatal write error and closes
+    itself, so a violation raised there was swallowed and the test passed.
+    """
+
+    def it_raises_the_violation_in_the_code_that_sends_for_small_test(
+        self, udp_localhost_server: tuple[socket.socket, tuple[str, int]]
+    ) -> None:
+        """Verify transport.sendto() raises in the sending coroutine, and nothing is sent."""
+        server, address = udp_localhost_server
+        blocker = SocketPatchingNetworkBlocker()
+
+        try:
+            blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                asyncio.run(_send_one_datagram(address))
+
+        finally:
+            blocker.reset()
+
+        assert (exc_info.value.host, exc_info.value.port) == address
+        with pytest.raises(BlockingIOError):
+            server.recv(16)
+
+    def it_sends_to_localhost_for_medium_test__control(
+        self, udp_localhost_server: tuple[socket.socket, tuple[str, int]]
+    ) -> None:
+        """Verify a medium test's datagram to localhost still goes out.
+
+        PASSES ON BASE: the socket's own check allowed it there too.
+        """
+        server, address = udp_localhost_server
+        blocker = SocketPatchingNetworkBlocker()
+
+        try:
+            blocker.activate(TestSize.MEDIUM, EnforcementMode.STRICT)
+            asyncio.run(_send_one_datagram(address))
+        finally:
+            blocker.reset()
+
+        server.settimeout(1.0)
+        assert server.recv(16) == b'x'
+
+    def it_sends_on_a_connected_endpoint_to_localhost_for_medium_test__control(
+        self, udp_localhost_server: tuple[socket.socket, tuple[str, int]]
+    ) -> None:
+        """Verify a connected endpoint's sendto(data), which names no address, sends to the peer connect() checked.
+
+        PASSES ON BASE: the socket's own check allowed it there too.
+        """
+        server, address = udp_localhost_server
+        blocker = SocketPatchingNetworkBlocker()
+
+        try:
+            blocker.activate(TestSize.MEDIUM, EnforcementMode.STRICT)
+            asyncio.run(_send_one_datagram_connected(address))
+        finally:
+            blocker.reset()
+
+        server.settimeout(1.0)
+        assert server.recv(16) == b'x'
+
+    def it_raises_the_transports_type_error_for_data_that_is_not_bytes_for_small_test(
+        self, udp_localhost_server: tuple[socket.socket, tuple[str, int]]
+    ) -> None:
+        """Verify sendto() of a str gets the transport's TypeError, not a violation, and nothing is sent.
+
+        PASSES ON BASE: the transport checked the data before its socket's sendto() was reached.
+        """
+        server, address = udp_localhost_server
+        blocker = SocketPatchingNetworkBlocker()
+
+        try:
+            blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+
+            with pytest.raises(TypeError) as exc_info:
+                asyncio.run(_send_text_as_a_datagram(address))
+
+        finally:
+            blocker.reset()
+
+        assert 'bytes-like' in str(exc_info.value)
+        with pytest.raises(BlockingIOError):
+            server.recv(16)
+
+
+@pytest.mark.medium
+class DescribeSocketPatchingNetworkBlockerNameLookupReports:
+    """A refused name lookup is reported as one (#43)."""
+
+    def it_says_a_small_test_building_an_http_server_looked_a_name_up(self) -> None:
+        """Verify HTTPServer(('127.0.0.1', 0), ...) is refused for the getfqdn() it makes, and the message says so.
+
+        It said 'network connection to 127.0.0.1:0' and suggested HTTP mocking libraries.
+        """
+        blocker = SocketPatchingNetworkBlocker()
+
+        try:
+            blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                HTTPServer(('127.0.0.1', 0), BaseHTTPRequestHandler)
+
+        finally:
+            blocker.reset()
+
+        message = str(exc_info.value)
+        assert 'Attempted name lookup of 127.0.0.1 (socket.getfqdn())' in message
+        assert '127.0.0.1:0' not in message
+        assert 'http.server.HTTPServer' in message
 
 
 @pytest.mark.large

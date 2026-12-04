@@ -63,6 +63,32 @@ See: https://pytest-test-categories.readthedocs.io/en/latest/errors/network-isol
 | Small | Mock network calls, use dependency injection, or upgrade to `@pytest.mark.medium` |
 | Medium | Use localhost for services, or upgrade to `@pytest.mark.large` |
 
+**Destinations without a port:** a unix-domain socket or another non-IP address has no port, so
+none is shown (`NetworkAccessViolationError.port` is `None`), and the suggested fixes fit it:
+
+| Destination | What happened | Small | Medium |
+|-------------|---------------|-------|--------|
+| Unix-domain socket | `Attempted network connection to unix:/var/run/docker.sock` (`unix:@name` for an abstract-namespace name) | Use a fake client for the socket, or upgrade to `@pytest.mark.medium` | Allowed (local IPC) |
+| Other family (netlink, packet, ...) | `Attempted network connection to AF_NETLINK:(0, 0)` | Use a fake, or upgrade to `@pytest.mark.large` | Use a fake, or upgrade to `@pytest.mark.large` |
+
+**Name lookups:** a refused call to `socket.getaddrinfo`, `gethostbyname`, `gethostbyname_ex`,
+`getnameinfo`, `gethostbyaddr` or `getfqdn` is reported as a lookup, with no port
+(`port` is `None`, and `NetworkAccessViolationError.resolver` names the function):
+
+```
+What happened:
+  Attempted name lookup of 127.0.0.1 (socket.getfqdn())
+
+To fix this (choose one):
+  • http.server.HTTPServer, wsgiref.simple_server, smtplib.SMTP and email.utils.make_msgid() call socket.getfqdn() themselves, on the address or name they are given
+  • Mock the lookup (e.g. mocker.patch("socket.getfqdn")) or the code that makes it
+  • Use dependency injection to provide a fake in place of the code that resolves names
+  • Change test category to @pytest.mark.medium (medium tests may resolve localhost and loopback IPs)
+```
+
+The first suggestion appears for `getfqdn()` only. A medium test is told to look up localhost or a
+loopback address only, to mock the lookup, or to upgrade to `@pytest.mark.large`.
+
 ---
 
 ### TC002: Filesystem Access Violation
