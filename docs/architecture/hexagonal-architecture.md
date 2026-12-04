@@ -179,11 +179,11 @@ class NetworkBlockerPort(ABC):
         """Deactivate network blocking, restoring normal socket behavior."""
 
     @abstractmethod
-    def check_connection_allowed(self, host: str, port: int) -> bool:
+    def check_connection_allowed(self, host: str, port: int | None) -> bool:
         """Check if a connection to host:port is allowed."""
 
     @abstractmethod
-    def on_violation(self, host: str, port: int, test_nodeid: str) -> None:
+    def on_violation(self, host: str, port: int | None, test_nodeid: str) -> None:
         """Handle a network access violation."""
 ```
 
@@ -286,9 +286,9 @@ class FakeNetworkBlocker(NetworkBlockerPort):
     Does not patch sockets - just tracks calls for verification.
     """
 
-    connection_attempts: list[tuple[str, int]] = []
+    connection_attempts: list[tuple[str, int | None]] = []
 
-    def check_connection_allowed(self, host: str, port: int) -> bool:
+    def check_connection_allowed(self, host: str, port: int | None) -> bool:
         self.connection_attempts.append((host, port))
         return self._should_allow(host, port)
 ```

@@ -1369,6 +1369,29 @@ class DescribeSocketPatchingNetworkBlockerSendDestinations:
         assert (exc_info.value.host, exc_info.value.port) == ('93.184.216.34', 53)
         assert sock.sent == []
 
+    @pytest.mark.parametrize('call_name', CALLS_WITH_DESTINATION)
+    def it_reads_an_address_with_tuples_own_methods(self, call_name: str) -> None:
+        """Verify a tuple subclass that lies about its length is checked as the address the real socket reads.
+
+        The real socket reads an address with tuple's own methods, whatever a subclass overrides. Asking
+        the subclass instead refused the call under a made-up host ("AF_INET:(...)"), and, once malformed
+        addresses were left to the real socket, let it through unchecked.
+        """
+
+        class _ShortLookingAddress(tuple):
+            __slots__ = ()
+
+            def __len__(self) -> int:
+                return 1
+
+        with _blocker_over_recording_socket(TestSize.SMALL):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                CALLS_WITH_DESTINATION[call_name](sock, _ShortLookingAddress(('93.184.216.34', 53)))
+
+        assert exc_info.value.host == '93.184.216.34'
+        assert sock.sent == []
+
 
 class _RecordingSSLMethods:
     """Stands in for ssl.SSLSocket's _real_connect() and sendto(), so nothing leaves the process.

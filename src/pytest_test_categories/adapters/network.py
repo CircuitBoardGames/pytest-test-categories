@@ -247,9 +247,10 @@ def _is_malformed_ip_address(family: int, address: object) -> bool:
     """
     if not isinstance(address, tuple):
         return True
-    if not _MIN_IP_ADDRESS_LENGTH <= len(address) <= _MAX_IP_ADDRESS_LENGTH[family]:
+    # tuple's own methods, as the real socket reads an address: a subclass may override __len__ and __getitem__.
+    if not _MIN_IP_ADDRESS_LENGTH <= tuple.__len__(address) <= _MAX_IP_ADDRESS_LENGTH[family]:
         return True
-    host, port = address[0], address[1]
+    host, port = tuple.__getitem__(address, 0), tuple.__getitem__(address, 1)
     return not isinstance(host, _IP_HOST_TYPES) or not hasattr(type(port), '__index__')
 
 
@@ -711,8 +712,8 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
             return
 
         is_ip_family = family is None or family in _IP_FAMILIES
-        if is_ip_family and isinstance(address, tuple) and len(address) >= _MIN_IP_ADDRESS_LENGTH:
-            host, port = _host_text(address[0]), address[1]
+        if is_ip_family and isinstance(address, tuple) and tuple.__len__(address) >= _MIN_IP_ADDRESS_LENGTH:
+            host, port = _host_text(tuple.__getitem__(address, 0)), tuple.__getitem__(address, 1)
             allowed = self._do_check_connection_allowed(host, port)  # type: ignore[arg-type]
         else:
             # None: a non-IP address has no port, so none is reported.

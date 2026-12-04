@@ -101,24 +101,24 @@ class NetworkBlockerPort(ABC):
         """Deactivate network blocking, restoring normal socket behavior."""
 
     @abstractmethod
-    def check_connection_allowed(self, host: str, port: int) -> bool:
+    def check_connection_allowed(self, host: str, port: int | None) -> bool:
         """Check if a connection to host:port is allowed.
 
         Args:
             host: The target hostname or IP address.
-            port: The target port number.
+            port: The target port number, or None for a name lookup or an address with no port.
 
         Returns:
             True if connection is allowed, False otherwise.
         """
 
     @abstractmethod
-    def on_violation(self, host: str, port: int, test_nodeid: str) -> None:
+    def on_violation(self, host: str, port: int | None, test_nodeid: str) -> None:
         """Handle a network access violation.
 
         Args:
-            host: The attempted target hostname.
-            port: The attempted target port.
+            host: The attempted target hostname, or the label of a non-IP address.
+            port: The attempted target port, or None for an address that has no port.
             test_nodeid: The pytest node ID of the violating test.
 
         Raises:
