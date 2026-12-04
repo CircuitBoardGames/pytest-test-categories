@@ -1519,7 +1519,10 @@ class DescribeSocketPatchingNetworkBlockerSSLSockets:
 
     @pytest.mark.parametrize('call_name', SSL_CALLS_WITH_DESTINATION)
     def it_allows_a_bytes_loopback_host_for_medium_tests(self, call_name: str) -> None:
-        """Verify a bytes loopback host, which the real socket accepts, reaches the real method (#43)."""
+        """Verify a bytes loopback host, which the real socket accepts, reaches the real method (#43).
+
+        The _real_connect case PASSES ON BASE: nothing stood in front of that method there, so every host reached it.
+        """
         with _blocker_over_ssl_stubs(TestSize.MEDIUM) as (sock, recorder):
             SSL_CALLS_WITH_DESTINATION[call_name](sock, (b'127.0.0.1', 443))
 
@@ -1607,7 +1610,11 @@ class DescribeSocketPatchingNetworkBlockerTypeErrors:
     @pytest.mark.parametrize('test_size', [TestSize.SMALL, TestSize.MEDIUM])
     @pytest.mark.parametrize('call_name', MALFORMED_PLAIN_SOCKET_CALLS)
     def it_raises_the_real_type_error_on_a_socket(self, test_size: TestSize, call_name: str) -> None:
-        """Verify the patched socket class passes a malformed call to the real method."""
+        """Verify the patched socket class passes a malformed call to the real method.
+
+        PASSES ON BASE: sendto_flags_and_none, connect_extra_argument and sendto_extra_argument only, which
+        got the real TypeError there too; the other nine were violations.
+        """
         blocker = SocketPatchingNetworkBlocker()
         blocker.activate(test_size, EnforcementMode.STRICT)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1623,7 +1630,10 @@ class DescribeSocketPatchingNetworkBlockerTypeErrors:
     @pytest.mark.parametrize('test_size', [TestSize.SMALL, TestSize.MEDIUM])
     @pytest.mark.parametrize('call_name', MALFORMED_CALLS)
     def it_raises_the_real_type_error_on_an_ssl_socket(self, test_size: TestSize, call_name: str) -> None:
-        """Verify the SSLSocket wrappers pass a malformed call to the real method."""
+        """Verify the SSLSocket wrappers pass a malformed call to the real method.
+
+        PASSES ON BASE: connect_address_keyword only, which got a TypeError there too; the other ten were violations.
+        """
         blocker = SocketPatchingNetworkBlocker()
         blocker.activate(test_size, EnforcementMode.STRICT)
         sock = _unconnected_ssl_socket()
