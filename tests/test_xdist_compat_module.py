@@ -218,6 +218,31 @@ class DescribeDistributionCountsWithMalformedPayload:
 
         assert result == {'small': 10, 'medium': 0, 'large': 2, 'xlarge': 1}
 
+    @pytest.mark.parametrize(
+        'huge_count',
+        [
+            pytest.param(10**400, id='above-float-range'),
+            pytest.param(2**53 + 1, id='just-above-bound'),
+        ],
+    )
+    def it_zeroes_a_count_above_the_bound_no_real_run_reaches(self, huge_count: int) -> None:
+        """A count above MAX_WORKER_TEST_COUNT (2**53) is zeroed; it used to overflow in calculate_percentages."""
+        payload = {'small': huge_count, 'medium': 1, 'large': 2, 'xlarge': 3}
+
+        result = deserialize_distribution_counts(payload)
+
+        assert result == {'small': 0, 'medium': 1, 'large': 2, 'xlarge': 3}
+
+    def it_keeps_a_count_at_the_bound(self) -> None:
+        """MAX_WORKER_TEST_COUNT (2**53) itself is kept.
+
+        PASSES ON BASE: a control. The bound must not zero a count percentages can still be computed from.
+        """
+        result = deserialize_distribution_counts({'small': 2**53, 'medium': 1})
+
+        assert result == {'small': 2**53, 'medium': 1, 'large': 0, 'xlarge': 0}
+        assert DistributionStats(counts=TestCounts(**result)).calculate_percentages().small == 100.0
+
     def it_ignores_unknown_keys(self) -> None:
         """Keys other than the four sizes are not passed on to TestCounts.
 
@@ -254,6 +279,16 @@ class DescribeTestnodedownWithMalformedDistributionPayload:
         pytest_testnodedown(self._node(config, {'small': 8, 'medium': -3, 'large': 'x', 'xlarge': 1}), None)
 
         assert config.distribution_stats.counts == TestCounts(small=8, medium=0, large=0, xlarge=1)
+
+    def it_zeroes_a_count_too_large_for_the_summary(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A count above float range used to be stored and overflow in the summary, validation and JSON report."""
+        monkeypatch.delenv(XDIST_WORKER_ENV, raising=False)
+        config = SimpleNamespace(_test_categories_state=PluginState(), distribution_stats=DistributionStats())
+
+        pytest_testnodedown(self._node(config, {'small': 10**400, 'medium': 1, 'large': 0, 'xlarge': 0}), None)
+
+        assert config.distribution_stats.counts == TestCounts(small=0, medium=1, large=0, xlarge=0)
+        assert config.distribution_stats.calculate_percentages().medium == 100.0
 
 
 @pytest.mark.small

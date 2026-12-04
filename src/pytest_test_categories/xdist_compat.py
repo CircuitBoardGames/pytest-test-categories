@@ -37,6 +37,10 @@ WORKEROUTPUT_DISTRIBUTION_KEY = 'test_categories_distribution'
 WORKEROUTPUT_REPORT_KEY = 'test_categories_report'
 WORKEROUTPUT_SUGGESTION_KEY = 'test_categories_suggestions'
 
+# The largest worker count kept: 2**53 is the largest int a float holds exactly, and percentages are computed in
+# float, so a larger count is one no real run has and only a broken or hostile worker sends (10**400 overflows).
+MAX_WORKER_TEST_COUNT = 2**53
+
 
 def is_xdist_worker() -> bool:
     """Check if current process is an xdist worker.
@@ -97,8 +101,8 @@ def serialize_distribution_counts(counts: TestCounts) -> dict[str, int]:
 
 
 def _count_or_zero(value: object) -> int:
-    """Return a worker's count if it is a non-negative int, else 0 (bool is not a count)."""
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+    """Return a worker's count if it is an int from 0 to MAX_WORKER_TEST_COUNT, else 0 (bool is not a count)."""
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_WORKER_TEST_COUNT:
         return value
     return 0
 
@@ -107,15 +111,17 @@ def deserialize_distribution_counts(data: object) -> dict[str, int]:
     """Deserialize distribution counts from worker output.
 
     The payload crosses a process boundary, so it is validated the way merge_report_data validates
-    its payload: a payload that is not a dict counts as no tests, and a count that is not a
-    non-negative int is zeroed while the valid counts next to it are kept. An exception here would
-    escape the controller's pytest_testnodedown hook, and TestCounts rejects negative counts.
+    its payload: a payload that is not a dict counts as no tests, and a count that is not an int
+    from 0 to MAX_WORKER_TEST_COUNT is zeroed while the valid counts next to it are kept. An
+    exception here would escape the controller's pytest_testnodedown hook, TestCounts rejects
+    negative counts, and a count above the bound would overflow when the terminal summary,
+    validation or the JSON report converts it to a percentage.
 
     Args:
         data: The serialized counts dict, as produced by serialize_distribution_counts.
 
     Returns:
-        A dict of non-negative ints, one per size, suitable for creating TestCounts.
+        A dict of ints from 0 to MAX_WORKER_TEST_COUNT, one per size, suitable for creating TestCounts.
 
     """
     if not isinstance(data, dict):
