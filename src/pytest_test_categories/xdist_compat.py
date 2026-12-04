@@ -17,6 +17,7 @@ Hooks used:
 
 from __future__ import annotations
 
+import math
 import os
 from typing import TYPE_CHECKING
 
@@ -177,12 +178,29 @@ def _merge_unsized_tests(target: TestSizeReport, unsized_tests: object) -> None:
             target.unsized_tests.append(nodeid)
 
 
+def _duration_or_none(value: object) -> float | None:
+    """Return a worker's duration as a float if a real run can have it, else None.
+
+    A real duration is a perf_counter difference: a finite, non-negative float. Anything else (not a
+    number, a bool, an int too large for a float, inf, nan, a negative) would be shown as a duration
+    or crash the detailed report, the suggestions or the JSON report, which format or validate it as a float.
+    """
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        duration = float(value)
+    except OverflowError:
+        return None
+    return duration if math.isfinite(duration) and duration >= 0 else None
+
+
 def _merge_durations(target: TestSizeReport, durations: object) -> None:
-    """Merge test durations from worker data into target report."""
+    """Merge test durations from worker data into target report, skipping any a real run cannot have."""
     if not isinstance(durations, dict):
         return
-    for nodeid, duration in durations.items():
-        if isinstance(duration, (int, float)):
+    for nodeid, value in durations.items():
+        duration = _duration_or_none(value)
+        if duration is not None:
             target.test_durations[nodeid] = duration
 
 
@@ -262,11 +280,12 @@ def _merge_observations(collector: SuggestionCollector, observations: object) ->
 
 
 def _merge_execution_times(collector: SuggestionCollector, execution_times: object) -> None:
-    """Merge execution times from worker data, skipping any non-numeric duration."""
+    """Merge execution times from worker data, skipping any duration a real run cannot have."""
     if not isinstance(execution_times, dict):
         return
-    for nodeid, duration in execution_times.items():
-        if isinstance(nodeid, str) and isinstance(duration, (int, float)):
+    for nodeid, value in execution_times.items():
+        duration = _duration_or_none(value)
+        if isinstance(nodeid, str) and duration is not None:
             collector.record_execution_time(nodeid, duration)
 
 

@@ -655,3 +655,54 @@ class DescribeReportAggregationWithMalformedPayload:
         merge_report_data(target, ['not', 'a', 'dict'])
 
         assert target.get_total_tests() == 0
+
+
+# Durations a worker could send that no real run has: perf_counter differences are finite and non-negative.
+_DURATIONS_NO_RUN_HAS = [
+    pytest.param(10**400, id='int-too-large-for-a-float'),
+    pytest.param(float('inf'), id='inf'),
+    pytest.param(float('-inf'), id='minus-inf'),
+    pytest.param(float('nan'), id='nan'),
+    pytest.param(-0.5, id='negative'),
+    pytest.param(True, id='bool'),
+]
+
+
+@pytest.mark.small
+class DescribeWorkerDurationsNoRunCanHave:
+    """A worker duration or execution time no real run can have is dropped like a non-numeric one.
+
+    Both merges used to keep any int or float. The detailed report, the suggestions and the JSON
+    report then raised OverflowError or ValidationError on an int too large for a float, and showed
+    inf, nan or a negative duration as if a test had taken that long.
+    """
+
+    @pytest.mark.parametrize('duration', _DURATIONS_NO_RUN_HAS)
+    def it_drops_the_report_duration_and_keeps_its_neighbour(self, duration: object) -> None:
+        """merge_report_data stores no duration for the bad entry and the valid one beside it."""
+        target = TestSizeReport()
+
+        merge_report_data(target, {'test_durations': {'test_a': duration, 'test_b': 1.5}})
+
+        assert target.test_durations == {'test_b': 1.5}
+
+    @pytest.mark.parametrize('duration', _DURATIONS_NO_RUN_HAS)
+    def it_drops_the_execution_time_and_keeps_its_neighbour(self, duration: object) -> None:
+        """merge_suggestion_data records no execution time for the bad entry and the valid one beside it."""
+        controller = SuggestionCollector()
+
+        merge_suggestion_data(controller, {'execution_times': {'t.py::bad': duration, 't.py::good': 1.5}})
+
+        assert controller.get_all_test_nodeids() == {'t.py::good'}
+        assert controller.get_execution_time('t.py::good') == 1.5
+
+    def it_keeps_a_zero_and_an_int_duration_as_floats(self) -> None:
+        """Zero is a real duration, and an int one is kept as the float the report declares."""
+        target = TestSizeReport()
+        controller = SuggestionCollector()
+
+        merge_report_data(target, {'test_durations': {'test_a': 0, 'test_b': 2}})
+        merge_suggestion_data(controller, {'execution_times': {'t.py::a': 0, 't.py::b': 2}})
+
+        assert [(v, type(v)) for v in target.test_durations.values()] == [(0.0, float), (2.0, float)]
+        assert [controller.get_execution_time('t.py::a'), controller.get_execution_time('t.py::b')] == [0.0, 2.0]

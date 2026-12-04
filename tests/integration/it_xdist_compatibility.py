@@ -19,6 +19,7 @@ skipped when running under xdist (e.g., `pytest -n auto`).
 
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
@@ -825,3 +826,85 @@ class DescribeXdistLoadGroupDistribution:
         assert '2 tests' in stdout
         assert 'Medium' in stdout
         assert '2 tests' in stdout
+
+
+_TAMPER_CONFTEST = """
+import pytest
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session):
+    # Stand in for a broken worker: replace every duration it sends with one no real run has.
+    out = getattr(session.config, 'workeroutput', None)
+    if out is None:
+        return
+    report = out['test_categories_report']
+    report['test_durations'] = dict.fromkeys(report['test_durations'], {bad})
+    suggestions = out['test_categories_suggestions']
+    suggestions['execution_times'] = dict.fromkeys(suggestions['execution_times'], {bad})
+"""
+
+_BAD_DURATIONS = [
+    pytest.param('10**400', id='int-too-large-for-a-float'),
+    pytest.param("float('inf')", id='inf'),
+    pytest.param("float('nan')", id='nan'),
+    pytest.param('-5.0', id='negative'),
+]
+
+
+@pytest.mark.medium
+class DescribeXdistWorkerDurationNoRunCanHave:
+    """A worker duration no real run can have is dropped before the controller reports it.
+
+    An int too large for a float used to crash the controller's detailed report, suggestions and
+    JSON report; inf, nan and negatives were shown as durations (inf marked a small test SLOW).
+    """
+
+    @pytest.mark.parametrize('bad', _BAD_DURATIONS)
+    def it_reports_and_suggests_without_the_bad_duration(self, pytester: pytest.Pytester, bad: str) -> None:
+        """The detailed report shows no recorded duration, and the suggestions have nothing to suggest from."""
+        pytester.makeconftest(_TAMPER_CONFTEST.format(bad=bad))
+        pytester.makepyfile(
+            test_example="""
+            import pytest
+
+            @pytest.mark.small
+            def test_one():
+                assert True
+            """
+        )
+
+        result = pytester.runpytest('-n', '2', '--test-size-report=detailed', '--test-categories-suggest')
+
+        assert result.ret == pytest.ExitCode.OK
+        result.stdout.re_match_lines([r'test_example\.py::test_one \[SMALL\] +small +0\.0s +Pass$'])
+        # With the duration dropped the controller holds nothing about the test, so there is nothing to suggest.
+        assert 'Test Categorization Suggestions' not in result.stdout.str()
+
+    # inf and nan are absent here: the JSON report already wrote them as null.
+    @pytest.mark.parametrize(
+        'bad',
+        [
+            pytest.param('10**400', id='int-too-large-for-a-float'),
+            pytest.param('-5.0', id='negative'),
+        ],
+    )
+    def it_writes_the_json_report_without_the_bad_duration(self, pytester: pytest.Pytester, bad: str) -> None:
+        """The JSON report is written, with no duration for the test (a huge int used to raise ValidationError)."""
+        pytester.makeconftest(_TAMPER_CONFTEST.format(bad=bad))
+        pytester.makepyfile(
+            test_example="""
+            import pytest
+
+            @pytest.mark.small
+            def test_one():
+                assert True
+            """
+        )
+        report_path = pytester.path / 'report.json'
+
+        result = pytester.runpytest('-n', '2', '--test-size-report=json', f'--test-size-report-file={report_path}')
+
+        assert result.ret == pytest.ExitCode.OK
+        assert [(t['name'], t['duration']) for t in json.loads(report_path.read_text())['tests']] == [
+            ('test_example.py::test_one [SMALL]', None),
+        ]
