@@ -6,6 +6,8 @@ including worker detection, serialization, and data merging.
 
 from __future__ import annotations
 
+import math
+import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -23,6 +25,7 @@ from pytest_test_categories.types import (
     TestSize,
 )
 from pytest_test_categories.xdist_compat import (
+    MAX_WORKER_DURATION_SECONDS,
     WORKEROUTPUT_DISTRIBUTION_KEY,
     WORKEROUTPUT_REPORT_KEY,
     WORKEROUTPUT_SUGGESTION_KEY,
@@ -657,7 +660,8 @@ class DescribeReportAggregationWithMalformedPayload:
         assert target.get_total_tests() == 0
 
 
-# Durations a worker could send that no real run has: perf_counter differences are finite and non-negative.
+# Durations a worker could send that no real run has: perf_counter differences are finite and non-negative,
+# and no test runs for longer than MAX_WORKER_DURATION_SECONDS (a year).
 _DURATIONS_NO_RUN_HAS = [
     pytest.param(10**400, id='int-too-large-for-a-float'),
     pytest.param(float('inf'), id='inf'),
@@ -665,6 +669,10 @@ _DURATIONS_NO_RUN_HAS = [
     pytest.param(float('nan'), id='nan'),
     pytest.param(-0.5, id='negative'),
     pytest.param(True, id='bool'),
+    pytest.param(sys.float_info.max, id='largest-float'),
+    pytest.param(2**1023, id='int-2**1023'),
+    pytest.param(10**308, id='int-10**308'),
+    pytest.param(math.nextafter(MAX_WORKER_DURATION_SECONDS, math.inf), id='just-above-a-year'),
 ]
 
 
@@ -706,3 +714,66 @@ class DescribeWorkerDurationsNoRunCanHave:
 
         assert [(v, type(v)) for v in target.test_durations.values()] == [(0.0, float), (2.0, float)]
         assert [controller.get_execution_time('t.py::a'), controller.get_execution_time('t.py::b')] == [0.0, 2.0]
+
+    def it_keeps_a_duration_of_exactly_a_year(self) -> None:
+        """The bound itself is kept: only a duration longer than a year is one no test has."""
+        target = TestSizeReport()
+        controller = SuggestionCollector()
+
+        merge_report_data(target, {'test_durations': {'test_a': MAX_WORKER_DURATION_SECONDS}})
+        merge_suggestion_data(controller, {'execution_times': {'t.py::a': MAX_WORKER_DURATION_SECONDS}})
+
+        assert MAX_WORKER_DURATION_SECONDS == 365 * 24 * 60 * 60
+        assert [target.test_durations['test_a'], controller.get_execution_time('t.py::a')] == [31536000.0, 31536000.0]
+
+    def it_stores_minus_zero_as_zero(self) -> None:
+        """-0.0 is kept as 0.0, so the reports do not print -0.0s or -0ms."""
+        target = TestSizeReport()
+        controller = SuggestionCollector()
+
+        merge_report_data(target, {'test_durations': {'test_a': -0.0}})
+        merge_suggestion_data(controller, {'execution_times': {'t.py::a': -0.0}})
+
+        assert [str(target.test_durations['test_a']), str(controller.get_execution_time('t.py::a'))] == ['0.0', '0.0']
+
+
+@pytest.mark.small
+class DescribeWorkerReportNodeIdNotAStr:
+    """An entry of the worker report whose node ID is not a str is skipped, as merge_suggestion_data skips one.
+
+    A node ID is a str. merge_report_data kept any, so an int in sized_tests or unsized_tests made the
+    controller's detailed report raise TypeError when it sorted them, and one in test_durations or
+    test_outcomes was stored under a key no test has.
+    """
+
+    def it_skips_a_duration_whose_node_id_is_not_a_str(self) -> None:
+        """Only the duration stored under a str node ID is kept."""
+        target = TestSizeReport()
+
+        merge_report_data(target, {'test_durations': {5: 1.0, ('t.py', 'test_a'): 2.0, 'test_b': 1.5}})
+
+        assert target.test_durations == {'test_b': 1.5}
+
+    def it_skips_an_outcome_whose_node_id_is_not_a_str(self) -> None:
+        """Only the outcome stored under a str node ID is kept."""
+        target = TestSizeReport()
+
+        merge_report_data(target, {'test_outcomes': {5: 'passed', None: 'failed', 'test_b': 'passed'}})
+
+        assert target.test_outcomes == {'test_b': 'passed'}
+
+    def it_skips_a_sized_test_whose_node_id_is_not_a_str(self) -> None:
+        """Only the str node IDs are added to the size's list."""
+        target = TestSizeReport()
+
+        merge_report_data(target, {'sized_tests': {'small': [5, 'test_b', None]}})
+
+        assert target.sized_tests[TestSize.SMALL] == ['test_b']
+
+    def it_skips_an_unsized_test_whose_node_id_is_not_a_str(self) -> None:
+        """Only the str node IDs are added to the unsized list."""
+        target = TestSizeReport()
+
+        merge_report_data(target, {'unsized_tests': [5, 'test_b', 1.5]})
+
+        assert target.unsized_tests == ['test_b']

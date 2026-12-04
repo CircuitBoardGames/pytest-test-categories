@@ -848,6 +848,9 @@ _BAD_DURATIONS = [
     pytest.param("float('inf')", id='inf'),
     pytest.param("float('nan')", id='nan'),
     pytest.param('-5.0', id='negative'),
+    pytest.param("__import__('sys').float_info.max", id='largest-float'),
+    pytest.param('2**1023', id='int-2**1023'),
+    pytest.param('10**308', id='int-10**308'),
 ]
 
 
@@ -886,6 +889,8 @@ class DescribeXdistWorkerDurationNoRunCanHave:
         [
             pytest.param('10**400', id='int-too-large-for-a-float'),
             pytest.param('-5.0', id='negative'),
+            pytest.param("__import__('sys').float_info.max", id='largest-float'),
+            pytest.param('10**308', id='int-10**308'),
         ],
     )
     def it_writes_the_json_report_without_the_bad_duration(self, pytester: pytest.Pytester, bad: str) -> None:
@@ -908,3 +913,136 @@ class DescribeXdistWorkerDurationNoRunCanHave:
         assert [(t['name'], t['duration']) for t in json.loads(report_path.read_text())['tests']] == [
             ('test_example.py::test_one [SMALL]', None),
         ]
+
+    def it_reports_a_minus_zero_duration_as_zero(self, pytester: pytest.Pytester) -> None:
+        """A worker's -0.0 is shown as 0.0s and written to the JSON report as 0.0, not -0.0."""
+        pytester.makeconftest(_TAMPER_CONFTEST.format(bad='-0.0'))
+        pytester.makepyfile(
+            test_example="""
+            import pytest
+
+            @pytest.mark.small
+            def test_one():
+                assert True
+            """
+        )
+        report_path = pytester.path / 'report.json'
+
+        result = pytester.runpytest('-n', '2', '--test-size-report=detailed')
+        json_result = pytester.runpytest('-n', '2', '--test-size-report=json', f'--test-size-report-file={report_path}')
+
+        assert [result.ret, json_result.ret] == [pytest.ExitCode.OK, pytest.ExitCode.OK]
+        result.stdout.re_match_lines([r'test_example\.py::test_one \[SMALL\] +small +0\.0s +Pass$'])
+        assert [str(t['duration']) for t in json.loads(report_path.read_text())['tests']] == ['0.0']
+
+
+_MOCKED_CLOCK_CONFTEST = """
+import pytest
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_makereport(item, call):
+    # Stand in for a plugin that mocks the clock: pytest's own report says the call lasted {bad}.
+    if call.when != 'call':
+        return None
+    report = pytest.TestReport.from_item_and_call(item, call)
+    report.duration = {bad}
+    return report
+"""
+
+
+@pytest.mark.medium
+class DescribeXdistWorkerReportDurationFromAMockedClock:
+    """A report.duration no real run has, set on a worker by a plugin, reaches the controller and is dropped there.
+
+    The worker's plugin takes the call phase's report.duration as the test's duration and sends it to the
+    controller, so a mocked clock is one way a real -n run carries such a value. On the worker itself the
+    duration is still validated against the time limit, so a year-long small test fails there.
+    """
+
+    def it_shows_minus_zero_as_zero(self, pytester: pytest.Pytester) -> None:
+        """-0.0 reaches the detailed report as 0.0s."""
+        pytester.makeconftest(_MOCKED_CLOCK_CONFTEST.format(bad='-0.0'))
+        pytester.makepyfile(
+            test_example="""
+            import pytest
+
+            @pytest.mark.small
+            def test_one():
+                assert True
+            """
+        )
+
+        result = pytester.runpytest('-n', '2', '--test-size-report=detailed')
+
+        assert result.ret == pytest.ExitCode.OK
+        result.stdout.re_match_lines([r'test_example\.py::test_one \[SMALL\] +small +0\.0s +Pass$'])
+
+    def it_drops_the_largest_float(self, pytester: pytest.Pytester) -> None:
+        """The worker fails the test for its time limit; the controller shows no 309-digit duration or suggestion."""
+        pytester.makeconftest(_MOCKED_CLOCK_CONFTEST.format(bad="__import__('sys').float_info.max"))
+        pytester.makepyfile(
+            test_example="""
+            import pytest
+
+            @pytest.mark.small
+            def test_one():
+                assert True
+            """
+        )
+
+        result = pytester.runpytest('-n', '2', '--test-size-report=detailed', '--test-categories-suggest')
+
+        assert result.ret == pytest.ExitCode.TESTS_FAILED
+        result.stdout.re_match_lines([r'test_example\.py::test_one \[SMALL\] +small +0\.0s +FAIL$'])
+        assert 'Test Categorization Suggestions' not in result.stdout.str()
+
+
+_NON_STR_NODE_ID_CONFTEST = """
+import pytest
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session):
+    # Stand in for a broken worker: add an entry under a node ID that is not a str to every part of the report.
+    out = getattr(session.config, 'workeroutput', None)
+    if out is None:
+        return
+    report = out['test_categories_report']
+    report['sized_tests']['small'].append(5)
+    report['unsized_tests'].append(6)
+    report['test_durations'][7] = 1.0
+    report['test_outcomes'][8] = 'passed'
+"""
+
+
+@pytest.mark.medium
+class DescribeXdistWorkerReportNodeIdNotAStr:
+    """A worker report entry whose node ID is not a str is skipped before the controller reports it.
+
+    An int in sized_tests or unsized_tests used to make the controller's detailed report raise TypeError
+    when it sorted the node IDs, failing the run.
+    """
+
+    def it_writes_the_detailed_report_without_the_entry(self, pytester: pytest.Pytester) -> None:
+        """The detailed report lists the real test only."""
+        pytester.makeconftest(_NON_STR_NODE_ID_CONFTEST)
+        pytester.makepyfile(
+            test_example="""
+            import pytest
+
+            @pytest.mark.small
+            def test_one():
+                assert True
+            """
+        )
+
+        result = pytester.runpytest('-n', '2', '--test-size-report=detailed')
+
+        assert result.ret == pytest.ExitCode.OK
+        result.stdout.re_match_lines(
+            [
+                r'-{72}$',
+                r'test_example\.py::test_one \[SMALL\] +small +\d+\.\ds +Pass$',
+                r'=+$',
+            ],
+            consecutive=True,
+        )

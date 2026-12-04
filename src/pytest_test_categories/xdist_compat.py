@@ -17,7 +17,6 @@ Hooks used:
 
 from __future__ import annotations
 
-import math
 import os
 from typing import TYPE_CHECKING
 
@@ -41,6 +40,11 @@ WORKEROUTPUT_SUGGESTION_KEY = 'test_categories_suggestions'
 # The largest worker count kept: 2**53 is the largest int a float holds exactly, and percentages are computed in
 # float, so a larger count is one no real run has and only a broken or hostile worker sends (10**400 overflows).
 MAX_WORKER_TEST_COUNT = 2**53
+
+# The longest worker duration kept, in seconds: a year. No test runs that long, so a longer one comes from a mocked or
+# broken clock or a hostile worker, and up to the largest float it would fill the detailed report, the JSON report and
+# the suggestion reason with a number of up to 309 digits.
+MAX_WORKER_DURATION_SECONDS = 365 * 24 * 60 * 60
 
 
 def is_xdist_worker() -> bool:
@@ -165,7 +169,7 @@ def _merge_sized_tests(target: TestSizeReport, sized_tests: object) -> None:
         except ValueError:
             continue
         for nodeid in tests:
-            if nodeid not in target.sized_tests[size]:
+            if isinstance(nodeid, str) and nodeid not in target.sized_tests[size]:
                 target.sized_tests[size].append(nodeid)
 
 
@@ -174,24 +178,24 @@ def _merge_unsized_tests(target: TestSizeReport, unsized_tests: object) -> None:
     if not isinstance(unsized_tests, list):
         return
     for nodeid in unsized_tests:
-        if nodeid not in target.unsized_tests:
+        if isinstance(nodeid, str) and nodeid not in target.unsized_tests:
             target.unsized_tests.append(nodeid)
 
 
 def _duration_or_none(value: object) -> float | None:
     """Return a worker's duration as a float if a real run can have it, else None.
 
-    A real duration is a perf_counter difference: a finite, non-negative float. Anything else (not a
-    number, a bool, an int too large for a float, inf, nan, a negative) would be shown as a duration
-    or crash the detailed report, the suggestions or the JSON report, which format or validate it as a float.
+    A real duration is a perf_counter difference: a non-negative float no longer than MAX_WORKER_DURATION_SECONDS.
+    Anything else (not a number, a bool, an int too large for a float, inf, nan, a negative, a duration
+    longer than a year) would be shown as a duration or crash the detailed report, the suggestions or the
+    JSON report, which format or validate it as a float. -0.0 is kept as 0.0, so no report prints -0.0s.
     """
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return None
-    try:
-        duration = float(value)
-    except OverflowError:
+    # The comparison is exact for an int of any size and false for nan, so no float() below can overflow.
+    if not 0 <= value <= MAX_WORKER_DURATION_SECONDS:
         return None
-    return duration if math.isfinite(duration) and duration >= 0 else None
+    return float(value) + 0.0  # + 0.0 turns -0.0 into 0.0 and leaves every other value as it is
 
 
 def _merge_durations(target: TestSizeReport, durations: object) -> None:
@@ -200,7 +204,7 @@ def _merge_durations(target: TestSizeReport, durations: object) -> None:
         return
     for nodeid, value in durations.items():
         duration = _duration_or_none(value)
-        if duration is not None:
+        if isinstance(nodeid, str) and duration is not None:
             target.test_durations[nodeid] = duration
 
 
@@ -209,7 +213,7 @@ def _merge_outcomes(target: TestSizeReport, outcomes: object) -> None:
     if not isinstance(outcomes, dict):
         return
     for nodeid, outcome in outcomes.items():
-        if isinstance(outcome, str):
+        if isinstance(nodeid, str) and isinstance(outcome, str):
             target.test_outcomes[nodeid] = outcome
 
 
@@ -220,7 +224,8 @@ def merge_report_data(
     """Merge worker report data into target report.
 
     This modifies the target report in place, adding all tests from the worker.
-    Worker data crosses a process boundary, so malformed parts are skipped, not raised.
+    Worker data crosses a process boundary, so malformed parts are skipped, not raised: an entry
+    whose node ID is not a str is skipped in every part, as merge_suggestion_data skips one.
 
     Args:
         target: The target report to merge into.
