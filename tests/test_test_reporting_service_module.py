@@ -258,6 +258,18 @@ class DescribeWriteDistributionSummary:
         output = writer.get_output()
         assert any('Large/XLarge tests are 30% of the suite (target: 7-13%)' in line for line in output)
 
+    def it_does_not_call_a_distribution_validation_rejects_on_track(self) -> None:
+        """9 small and 1 medium: 90% small is over its 85% maximum, so the status warns instead of "Great job!"."""
+        service = TestReportingService()
+        writer = StringBufferWriter()
+        stats = DistributionStats.update_counts({TestSize.SMALL: 9, TestSize.MEDIUM: 1})
+
+        service.write_distribution_summary(stats, writer)
+
+        output = writer.get_output()
+        assert any('Small tests are 90.00% of the suite (target: 75-85%)' in line for line in output)
+        assert not any('on track' in line for line in output)
+
     def it_writes_closing_separator(self) -> None:
         """Write closing separator at the end."""
         service = TestReportingService()

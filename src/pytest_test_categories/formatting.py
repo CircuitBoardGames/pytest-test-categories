@@ -77,6 +77,30 @@ MODERATE_SMALL_WARNING: Final[str] = """\
       • Moving complex setup into fixtures or helpers
 """
 
+SMALL_ABOVE_WARNING: Final[str] = """\
+    Status: Warning! Distribution needs improvement:
+      Small tests are {small:.2f}% of the suite (target: {target})
+      This suggests how components work together is under-tested. Consider:
+      • Adding medium tests for integration points small tests mock out
+      • Adding large tests for the most important end-to-end paths
+"""
+
+MEDIUM_BELOW_WARNING: Final[str] = """\
+    Status: Warning! Distribution needs improvement:
+      Medium tests are only {medium:.2f}% of the suite (target: {target})
+      This suggests integration between components is under-tested. Consider:
+      • Testing components together against local services (database, filesystem)
+      • Covering the integration points that small tests mock out
+"""
+
+LARGE_XLARGE_BELOW_WARNING: Final[str] = """\
+    Status: Warning! Distribution needs improvement:
+      Large/XLarge tests are only {large_xlarge_percentage:.2f}% of the suite (target: {target})
+      This suggests the system is rarely tested end to end. Consider:
+      • Adding end-to-end tests for the most important user journeys
+      • Checking that the configured large/xlarge target is the one you want
+"""
+
 SUCCESS_MESSAGE: Final[str] = """\
     Status: Great job! Your test distribution is on track.
 """
@@ -163,7 +187,13 @@ def get_status_message(
        points below its range (<50%)
     3. Medium percentage above its range (>20%)
     4. Small percentage below its range (<75%)
-    5. All good (success message)
+    5. Small percentage above its range (>85%)
+    6. Medium percentage below its range (<10%)
+    7. Large/XLarge percentage below its range (<2%)
+    8. All good (success message)
+
+    These are the bounds validate_distribution checks, compared the same way, so the success
+    message appears exactly when validation accepts the distribution.
 
     Args:
         percentages: The current test distribution percentages.
@@ -211,4 +241,30 @@ def get_status_message(
             small=percentages.small, target=format_target_range(small_range)
         ).splitlines()
 
+    under_represented = _under_represented_warning(percentages, effective_config)
+    if under_represented is not None:
+        return under_represented.splitlines()
+
     return SUCCESS_MESSAGE.splitlines()
+
+
+def _under_represented_warning(percentages: TestPercentages, config: DistributionConfig) -> str | None:
+    """Return the warning for the bounds validation rejects that the checks above do not cover, if one is crossed.
+
+    Small above its maximum, medium below its minimum and large/xlarge below its minimum. Without these the
+    status block said "on track" for a distribution validation fails.
+    """
+    small_range = config.get_small_range()
+    medium_range = config.get_medium_range()
+    large_xlarge_range = config.get_large_xlarge_range()
+    large_xlarge_percentage = percentages.large + percentages.xlarge
+
+    if percentages.small > small_range.max_value:
+        return SMALL_ABOVE_WARNING.format(small=percentages.small, target=format_target_range(small_range))
+    if percentages.medium < medium_range.min_value:
+        return MEDIUM_BELOW_WARNING.format(medium=percentages.medium, target=format_target_range(medium_range))
+    if large_xlarge_percentage < large_xlarge_range.min_value:
+        return LARGE_XLARGE_BELOW_WARNING.format(
+            large_xlarge_percentage=large_xlarge_percentage, target=format_target_range(large_xlarge_range)
+        )
+    return None

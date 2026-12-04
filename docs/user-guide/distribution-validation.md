@@ -112,7 +112,10 @@ The plugin warns when distribution is severely imbalanced. The thresholds below 
 terminal status block takes its ranges from the configured targets and tolerance (`--test-categories-*-target`,
 `--test-categories-tolerance` or the matching ini settings), the same ranges validation and the JSON report use. It flags
 large/xlarge tests above their maximum, small tests more than 25 points below their minimum, medium tests above their
-maximum, and small tests below their minimum.
+maximum, small tests below their minimum, and then the shares that are too low or too high the other way: small tests
+above their maximum, medium tests below their minimum and large/xlarge tests below their minimum. It checks the same
+bounds validation does, so it says "Great job! Your test distribution is on track." only for a distribution validation
+accepts.
 
 ### Small Tests < 50%
 

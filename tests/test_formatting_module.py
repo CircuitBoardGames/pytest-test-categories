@@ -10,7 +10,53 @@ import pytest
 
 from pytest_test_categories import formatting
 from pytest_test_categories.distribution.config import DistributionConfig
-from pytest_test_categories.distribution.stats import TestPercentages
+from pytest_test_categories.distribution.stats import (
+    DistributionRange,
+    DistributionStats,
+    TestCounts,
+    TestPercentages,
+)
+
+# Counts out of 10,000 tests give percentages in steps of 0.01, the precision TestPercentages rounds to.
+_SUITE = 10_000
+
+
+def _bound_steps(distribution_range: DistributionRange) -> set[int]:
+    """The range's bounds and target, and one step (0.01 points) either side of each bound, in hundredths."""
+    bounds = (round(distribution_range.min_value * 100), round(distribution_range.max_value * 100))
+    steps = {bound + offset for bound in bounds for offset in (-1, 0, 1)} | {round(distribution_range.target * 100)}
+    return {step for step in steps if 0 <= step <= _SUITE}
+
+
+def _boundary_counts(config: DistributionConfig) -> list[TestCounts]:
+    """Suites that put two of the three ranges at or next to a bound; the third share is the remainder."""
+    small_steps = _bound_steps(config.get_small_range())
+    medium_steps = _bound_steps(config.get_medium_range())
+    large_xlarge_steps = _bound_steps(config.get_large_xlarge_range())
+    shares = (
+        {(small, medium, _SUITE - small - medium) for small in small_steps for medium in medium_steps}
+        | {(small, _SUITE - small - big, big) for small in small_steps for big in large_xlarge_steps}
+        | {(_SUITE - medium - big, medium, big) for medium in medium_steps for big in large_xlarge_steps}
+    )
+    # Large/xlarge are judged as one share; split it so both sizes carry tests.
+    return [
+        TestCounts(small=small, medium=medium, large=big - big // 2, xlarge=big // 2)
+        for small, medium, big in sorted(shares)
+        if min(small, medium, big) >= 0
+    ]
+
+
+def _says_on_track(counts: TestCounts, config: DistributionConfig) -> bool:
+    percentages = DistributionStats(counts=counts).calculate_percentages()
+    return 'on track' in ' '.join(formatting.get_status_message(percentages, config))
+
+
+def _validation_accepts(counts: TestCounts, config: DistributionConfig) -> bool:
+    try:
+        DistributionStats(counts=counts).validate_distribution(config)
+    except ValueError:
+        return False
+    return True
 
 
 @pytest.mark.small
@@ -298,3 +344,63 @@ class DescribeGetStatusMessageWithConfiguredTargets:
         message = ' '.join(formatting.get_status_message(percentages))
 
         assert 'Large/XLarge tests are 10% of the suite (target: 2-8%)' in message
+
+
+@pytest.mark.small
+class DescribeGetStatusMessageAgreesWithValidation:
+    """The status block says "on track" only for a distribution validate_distribution accepts.
+
+    It used to check only four bounds (large/xlarge over, small far under, medium over, small under),
+    so it said "Great job!" for small above its maximum, medium below its minimum and large/xlarge
+    below its minimum, all of which validation rejects.
+    """
+
+    @pytest.mark.parametrize(
+        'config',
+        [
+            pytest.param(DistributionConfig(), id='default-80-15-5'),
+            pytest.param(DistributionConfig(small_target=10.0, medium_target=45.0, large_target=45.0), id='10-45-45'),
+            pytest.param(DistributionConfig(small_target=70.0, medium_target=20.0, large_target=10.0), id='70-20-10'),
+            pytest.param(DistributionConfig(small_tolerance=10.0, large_tolerance=1.5), id='custom-tolerances'),
+            pytest.param(DistributionConfig(small_target=72.5, medium_target=20.0, large_target=7.5), id='fractional'),
+            pytest.param(DistributionConfig(small_target=95.0, medium_target=5.0, large_target=0.0), id='floors-at-0'),
+        ],
+    )
+    def it_says_on_track_exactly_where_validation_accepts(self, config: DistributionConfig) -> None:
+        """Every suite at or one step either side of a range bound gets the same verdict from both."""
+        cases = _boundary_counts(config)
+
+        disagreements = [
+            counts for counts in cases if _says_on_track(counts, config) != _validation_accepts(counts, config)
+        ]
+
+        assert disagreements == []
+        assert any(_validation_accepts(counts, config) for counts in cases)
+
+    def it_warns_when_small_is_above_its_range(self) -> None:
+        """9 small and 1 medium: 90% small is over 85%, which validation rejects."""
+        percentages = DistributionStats(counts=TestCounts(small=9, medium=1)).calculate_percentages()
+
+        message = ' '.join(formatting.get_status_message(percentages))
+
+        assert 'Small tests are 90.00% of the suite (target: 75-85%)' in message
+        assert 'on track' not in message
+
+    def it_warns_when_medium_is_below_its_range(self) -> None:
+        """5% medium is under the 10-20% range; small and large/xlarge are in range."""
+        percentages = TestPercentages(small=85.0, medium=5.0, large=10.0, xlarge=0.0)
+
+        message = ' '.join(formatting.get_status_message(percentages, DistributionConfig(large_tolerance=5.0)))
+
+        assert 'Medium tests are only 5.00% of the suite (target: 10-20%)' in message
+        assert 'on track' not in message
+
+    def it_warns_when_large_xlarge_is_below_its_range(self) -> None:
+        """1/5/4/0 against 10/45/45: 40% large/xlarge is under 42-48%, which validation rejects."""
+        config = DistributionConfig(small_target=10.0, medium_target=45.0, large_target=45.0)
+        percentages = DistributionStats(counts=TestCounts(small=1, medium=5, large=4)).calculate_percentages()
+
+        message = ' '.join(formatting.get_status_message(percentages, config))
+
+        assert 'Large/XLarge tests are only 40.00% of the suite (target: 42-48%)' in message
+        assert 'on track' not in message

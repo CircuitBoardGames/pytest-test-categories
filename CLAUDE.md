@@ -270,7 +270,7 @@ The coverage target is stored in `coverage_target.txt` (currently 100.0).
 - Only validates timing for tests in 'call' phase (not setup/teardown)
 
 **Distribution Warnings**
-- The terminal status block takes its ranges and tolerance from the session's `DistributionConfig` (the configured targets), the ranges validation and the JSON report use. It checks four things only (large/xlarge over its maximum, small far under or under its minimum, medium over its maximum), so it can say "Great job!" for a distribution validation rejects, such as small above its maximum. With the defaults its thresholds are: <50% small tests (25 points below the small range), >8% large/xlarge, >20% medium
+- The terminal status block takes its ranges and tolerance from the session's `DistributionConfig` (the configured targets), the ranges validation and the JSON report use. It checks every bound `validate_distribution` checks, compared the same way, so it says "Great job!" exactly when validation accepts the distribution (held by `DescribeGetStatusMessageAgreesWithValidation` in `tests/test_formatting_module.py`). With the defaults, in priority order: >8% large/xlarge, <50% small (25 points below the small range), >20% medium or <75% small (the larger deviation), >85% small, <10% medium, <2% large/xlarge
 - Provides actionable guidance for improving distribution
 - Status message prioritizes most severe deviation
 

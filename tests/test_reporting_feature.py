@@ -388,6 +388,25 @@ class DescribeReportOutputWithConfiguredTargets:
         result.assert_outcomes(passed=4)
         result.stdout.fnmatch_lines(['*Large/XLarge tests are 50% of the suite (target: 23-27%)*'])
 
+    def it_does_not_call_a_suite_validation_rejects_on_track(self, pytester: pytest.Pytester) -> None:
+        """1/5/4/0 against 10/45/45: validation rejects 40% large/xlarge (42-48%), so the block is not "on track"."""
+        tests = ['@pytest.mark.small\ndef test_s(): pass']
+        tests += [f'@pytest.mark.medium\ndef test_m{i}(): pass' for i in range(5)]
+        tests += [f'@pytest.mark.large\ndef test_l{i}(): pass' for i in range(4)]
+        pytester.makepyfile(test_example='import pytest\n\n' + '\n\n'.join(tests))
+
+        result = pytester.runpytest(
+            '--test-categories-small-target=10',
+            '--test-categories-medium-target=45',
+            '--test-categories-large-target=45',
+            '--test-categories-distribution-enforcement=warn',
+        )
+
+        result.assert_outcomes(passed=10)
+        result.stdout.fnmatch_lines(['*Large/XLarge test percentage (40.00%) outside target range 42.00%-48.00%*'])
+        result.stdout.fnmatch_lines(['*Large/XLarge tests are only 40.00% of the suite (target: 42-48%)*'])
+        result.stdout.no_fnmatch_line('*on track*')
+
     def it_names_the_ini_configured_range(self, pytester: pytest.Pytester) -> None:
         """The ini targets reach the terminal block too: small 60 +/- 5."""
         pytester.makepyfile(test_example=self.TEST_FILE)
