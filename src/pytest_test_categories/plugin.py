@@ -556,8 +556,9 @@ def pytest_runtest_makereport(item: pytest.Item) -> Generator[None, None, None]:
     outcome = yield
     report = outcome.get_result()  # type: ignore[attr-defined]
 
-    # Only process call phase reports
+    # Only the call phase is timed; setup and teardown can only change the outcome the report shows
     if report.when != 'call':
+        _record_outcome_outside_call(session_state, item.nodeid, report)
         return
 
     # Get duration once for both validation and reporting
@@ -593,6 +594,30 @@ def pytest_runtest_makereport(item: pytest.Item) -> Generator[None, None, None]:
     suggestion_collector = cast('SuggestionCollector | None', session_state.suggestion_collector)
     if suggestion_collector is not None and duration is not None:
         suggestion_collector.record_execution_time(item.nodeid, duration)
+
+
+def _record_outcome_outside_call(
+    session_state: pytest_test_categories.types.PluginState, nodeid: str, report: pytest.TestReport
+) -> None:
+    """Record in the size report the outcome a setup or teardown phase gave a test, when it is not a pass.
+
+    A test is added to the report as passed when it is collected, and only its call phase updated that: a
+    test whose setup errored or was skipped (a skip mark, pytest.skip() in a fixture) has no call phase,
+    and the detailed and JSON reports said Pass / "passed" for it. A setup that failed is an error, one
+    that skipped a skip; a teardown that failed is an error unless the call itself failed.
+    """
+    if session_state.test_size_report is None or report.outcome == 'passed':
+        return
+    test_report = cast('TestSizeReport', session_state.test_size_report)
+    if report.outcome == 'skipped':
+        if report.when != 'setup':
+            return
+        outcome = 'skipped'
+    elif test_report.test_outcomes.get(nodeid) == 'failed':
+        return
+    else:
+        outcome = 'error'
+    TestReportingService().update_test_result(test_report, nodeid, outcome, None)
 
 
 @pytest.hookimpl

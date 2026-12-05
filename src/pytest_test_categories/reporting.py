@@ -42,6 +42,21 @@ def _format_duration(duration: float | None) -> str:
     return 'n/a' if duration is None else f'{duration:.1f}s'
 
 
+# The status the detailed report shows for each outcome but a pass (Pass, or SLOW past the size's limit). An
+# outcome not listed (failed, or none recorded) is FAIL.
+_STATUS_OF_OUTCOME = {'skipped': 'SKIP', 'error': 'ERROR'}
+
+# Outcomes the detailed report does not show in red, unless the test was slower than its size allows.
+_OUTCOMES_NOT_RED = frozenset({'passed', 'skipped'})
+
+
+def _status(outcome: str, *, exceeds_limit: bool) -> str:
+    """Render a test's outcome for the detailed report: Pass, SLOW, SKIP, ERROR or FAIL."""
+    if outcome == 'passed':
+        return 'SLOW' if exceeds_limit else 'Pass'
+    return _STATUS_OF_OUTCOME.get(outcome, 'FAIL')
+
+
 class BaselineViolation(BaseModel):
     """Record of a performance baseline violation.
 
@@ -73,7 +88,8 @@ class TestSizeReport(BaseModel):
             nodeid: The pytest node ID of the test
             size: The test size category, or None if unsized
             duration: The test execution time in seconds, if available
-            outcome: The test outcome (passed, failed, etc.)
+            outcome: The test outcome (passed, failed, skipped or error); the call phase, or a setup
+                or teardown that did not pass, replaces it once the test has run
 
         """
         if size is None:
@@ -195,10 +211,10 @@ class TestSizeReport(BaseModel):
                 outcome = self.test_outcomes.get(nodeid, 'unknown')
 
                 exceeds_limit = self.exceeds_time_limit(nodeid, size)
-                status = 'FAIL' if outcome != 'passed' else 'SLOW' if exceeds_limit else 'Pass'
+                status = _status(outcome, exceeds_limit=exceeds_limit)
 
                 line = f'{nodeid:40} {size.name.lower():8} {duration}      {status}'
-                if exceeds_limit or outcome != 'passed':
+                if exceeds_limit or outcome not in _OUTCOMES_NOT_RED:
                     terminalreporter.write_line(line, red=True)
                 else:
                     terminalreporter.write_line(line)
@@ -208,10 +224,10 @@ class TestSizeReport(BaseModel):
         for nodeid in sorted(self.unsized_tests):
             duration = _format_duration(self.test_durations.get(nodeid))
             outcome = self.test_outcomes.get(nodeid, 'unknown')
-            status = 'FAIL' if outcome != 'passed' else 'Pass'
+            status = _status(outcome, exceeds_limit=False)
 
             line = f'{nodeid:40} unsized  {duration}      {status}'
-            if outcome != 'passed':
+            if outcome not in _OUTCOMES_NOT_RED:
                 terminalreporter.write_line(line, red=True)
             else:
                 terminalreporter.write_line(line)

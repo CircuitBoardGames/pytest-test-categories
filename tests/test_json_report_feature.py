@@ -405,3 +405,119 @@ class DescribeJsonReportDistributionTargets:
         assert distribution['large']['target'] is None
         assert distribution['xlarge']['target'] is None
         assert distribution['large_xlarge']['target'] == 5.0
+
+
+# Tests whose outcome no call phase gives: a setup error, a skip mark, a skip in a fixture, a teardown error;
+# and for contrast a teardown skip (the test still passed), a skip and a failure in the call itself, and a pass.
+OUTCOMES_OUTSIDE_THE_CALL_PHASE = """
+import pytest
+
+@pytest.fixture
+def broken():
+    raise RuntimeError('setup failed')
+
+@pytest.fixture
+def skipping():
+    pytest.skip('no service')
+
+@pytest.fixture
+def broken_teardown():
+    yield
+    raise RuntimeError('teardown failed')
+
+@pytest.fixture
+def skipping_teardown():
+    yield
+    pytest.skip('cleanup unavailable')
+
+@pytest.mark.small
+def test_setup_error(broken):
+    pass
+
+@pytest.mark.small
+@pytest.mark.skip(reason='not today')
+def test_skip_mark():
+    pass
+
+@pytest.mark.small
+def test_skip_in_fixture(skipping):
+    pass
+
+@pytest.mark.small
+def test_teardown_error(broken_teardown):
+    pass
+
+@pytest.mark.small
+def test_failed_with_teardown_error(broken_teardown):
+    assert False
+
+@pytest.mark.small
+def test_skip_in_teardown(skipping_teardown):
+    pass
+
+@pytest.mark.small
+def test_skip_in_call():
+    pytest.skip('later')
+
+@pytest.mark.small
+def test_pass():
+    pass
+"""
+
+# What each of those tests is reported as, by name.
+EXPECTED_OUTCOMES = {
+    'test_setup_error': 'error',
+    'test_skip_mark': 'skipped',
+    'test_skip_in_fixture': 'skipped',
+    'test_teardown_error': 'error',
+    'test_failed_with_teardown_error': 'failed',
+    'test_skip_in_teardown': 'passed',
+    'test_skip_in_call': 'skipped',
+    'test_pass': 'passed',
+}
+
+
+@pytest.mark.medium
+class DescribeOutcomesOutsideTheCallPhase:
+    """A test whose setup errored or skipped, or whose teardown errored, is reported as such (#58).
+
+    Every test was added to the size report as passed when it was collected, and only its call phase
+    changed that: the JSON report said "passed" and the detailed report Pass for a test whose setup errored
+    and for a skipped one (a skip in the call itself was FAIL in the detailed report).
+    """
+
+    def it_reports_each_outcome_in_json(self, pytester: pytest.Pytester) -> None:
+        """Verify the JSON report's status is error, skipped or failed for each test as pytest ran it."""
+        pytester.makepyfile(test_outcomes=OUTCOMES_OUTSIDE_THE_CALL_PHASE)
+        report_path = pytester.path / 'report.json'
+
+        result = pytester.runpytest('--test-size-report=json', f'--test-size-report-file={report_path}')
+
+        # pytest counts the teardown skip as a skip beside the pass, and the teardown error beside the failure.
+        result.assert_outcomes(passed=3, failed=1, skipped=4, errors=3)
+        statuses = {
+            name: test['status']
+            for test in json.loads(report_path.read_text())['tests']
+            for name in EXPECTED_OUTCOMES
+            if test['name'].split('::')[-1].split(' ')[0] == name
+        }
+        assert statuses == EXPECTED_OUTCOMES
+
+    def it_reports_each_outcome_in_the_detailed_report(self, pytester: pytest.Pytester) -> None:
+        """Verify the detailed report shows ERROR, SKIP or FAIL for each test as pytest ran it, Pass for the pass."""
+        pytester.makepyfile(test_outcomes=OUTCOMES_OUTSIDE_THE_CALL_PHASE)
+
+        result = pytester.runpytest('--test-size-report=detailed')
+
+        result.stdout.re_match_lines(
+            [
+                r'test_outcomes\.py::test_failed_with_teardown_error.* small +\d+\.\ds +FAIL$',
+                r'test_outcomes\.py::test_pass.* small +\d+\.\ds +Pass$',
+                r'test_outcomes\.py::test_setup_error.* small +n/a +ERROR$',
+                r'test_outcomes\.py::test_skip_in_call.* small +\d+\.\ds +SKIP$',
+                r'test_outcomes\.py::test_skip_in_fixture.* small +n/a +SKIP$',
+                r'test_outcomes\.py::test_skip_in_teardown.* small +\d+\.\ds +Pass$',
+                r'test_outcomes\.py::test_skip_mark.* small +n/a +SKIP$',
+                r'test_outcomes\.py::test_teardown_error.* small +\d+\.\ds +ERROR$',
+            ]
+        )

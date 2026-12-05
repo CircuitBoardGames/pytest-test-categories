@@ -112,7 +112,8 @@ The following network entry points are intercepted:
   nothing), and a send in WARN mode is recorded once, not once by the transport and again by its socket.
   That holds for a datagram the socket could not take at once (its buffer was full), which the transport
   keeps and the event loop sends later, and for the send `loop.sock_sendto()` (or any caller) makes again
-  after `BlockingIOError`, through the same socket to the very same address object
+  after `BlockingIOError`: the very same data object, holding the same bytes, through the same socket to
+  the very same address object. Another datagram to that address object is a send of its own, and is recorded
 - `socket.getaddrinfo`, `gethostbyname`, `gethostbyname_ex`, `getnameinfo`, `gethostbyaddr`, `getfqdn` -
   name resolution. Small tests may call none of them; medium tests may resolve `localhost` or a
   loopback address only. `getfqdn()` with no name (or `''`, `'0.0.0.0'`, `'::'`) names the local
@@ -124,7 +125,11 @@ The following network entry points are intercepted:
   refuses before it looks anything up (`getfqdn(None)`, `gethostbyname(123)`, a bytearray
   host for `getaddrinfo()`), or arguments that do not fit its parameters (`getaddrinfo('example.com')`
   with no port, `getnameinfo(sockaddr)` with no flags, `gethostbyname('example.com', 'x')`), gets the
-  resolver's own `TypeError` or `AttributeError` at every size. So does a number it cannot parse:
+  resolver's own `TypeError` or `AttributeError` at every size. So does a string it cannot encode: a
+  `getaddrinfo()` host the idna codec refuses (`'\ud800'`, a label over 63 characters) or a port that is
+  no UTF-8 (`getaddrinfo(host, '\ud800')`; `UnicodeError`), a `getnameinfo()` host that is no UTF-8 or holds
+  a NUL, and a `gethostbyname()`, `gethostbyname_ex()`, `gethostbyaddr()` or `getfqdn()` host that is a
+  non-ASCII `str` the idna codec refuses or holds a NUL (`UnicodeError`, `TypeError`). So does a number it cannot parse:
   a `getaddrinfo()` family, type, proto or flags that is not an integer (`TypeError`) or does not fit a
   C int (`flags=2**40`; `OverflowError`), a `getaddrinfo()` port that is not an `int`, `str`, `bytes`
   or `None` (`OSError: Int or String expected`; a `bool` port is checked by its host instead, because
@@ -170,15 +175,22 @@ unchecked, so the caller gets that `TypeError` at every size, not a violation: a
 not a tuple, has the wrong length, or has a host that is not `str`/`bytes`/`bytearray` or a port
 (or IPv6 flowinfo or scope_id) that is not an integer (`sendto(data, 0)`, `connect(('127.0.0.1',))`,
 `connect(('::1', 9, 'x'))`), an `AF_UNIX` address that is neither a `str` nor bytes-like (`connect(123)`,
-`connect(None)`), an address passed by keyword to a plain socket, and missing or extra arguments. Types
-are read as the real socket reads them: an object whose `__class__` claims to be a `str`, `bytes`,
-`bytearray` or `tuple` is none of them, and gets the real `TypeError`. A port too large for a C int
-(`2**40`) gets the real `OverflowError` the same way. A port outside 0-65535
+`connect(None)`), a host the socket's idna converter refuses (a non-ASCII `str` the idna codec cannot
+encode, or a host with a NUL in it: `connect(('127.0.0.1\0', 9))`), an address passed by keyword to a
+plain socket, and missing or extra arguments. Types are read as the real socket reads them: an object
+whose `__class__` claims to be a `str`, `bytes`, `bytearray` or `tuple` is none of them, and gets the
+real `TypeError`; a port, flowinfo or scope_id has `__index__` when its type's namespaces define it,
+as the real socket reads it, even when its metaclass hides the name from `hasattr()`. A port too large
+for a C int (`2**40`) gets the real `OverflowError` the same way. A port outside 0-65535
 (`connect(('127.0.0.1', 70000))`) and an IPv6 flowinfo above 20 bits (`connect(('::1', 9, 2**20))`) get
-it too when the host is a numeric address as `inet_pton` reads one (`127.1` or a scoped `fe80::1%lo` is
-not, and is checked as a name), but the real socket resolves the host before it checks those
-ranges: `connect(('example.com', 70000))` looks `example.com` up first, so it is checked as that host
-and refused where the size forbids it. An `AF_UNIX` path given as any bytes-like object (a
+it too when the host is a numeric address the C library reads without a lookup: what `inet_pton`
+reads, and what the real socket then hands to `getaddrinfo()`, which parses `127.1`, `0x7f.0.0.1`,
+`2130706433`, full-width digits (which the idna codec makes ASCII) and a scoped `fe80::1%lo` itself, and
+refuses an address of the other family (`127.0.0.1` on an `AF_INET6` socket; `gaierror`), all without a
+lookup. The blocker asks the C `getaddrinfo()` with `AI_NUMERICHOST`, which never looks anything up.
+But the real socket resolves any other host before it checks those ranges:
+`connect(('example.com', 70000))` looks `example.com` up first, so it is checked as that host and
+refused where the size forbids it. An `AF_UNIX` path given as any bytes-like object (a
 `memoryview`, say) is reported as the path it holds.
 
 ### Wrapper Lifetime
@@ -217,7 +229,8 @@ before the first one activated.
   needs Windows, and no Windows runner is configured); uvloop (not a dependency, and its transports are
   not patched: see above); a real TLS handshake (the `SSLSocket` tests wrap a socket without one, since
   the check runs in `_real_connect()` before any handshake starts, and a handshake needs certificates
-  and a TLS server). The real-error checks follow the CPython 3.13 socket module's parsing; the errors
+  and a TLS server); a real full socket buffer (every test that holds a datagram back simulates the
+  kernel's `EAGAIN` with a socket subclass whose `sendto()` raises `BlockingIOError`). The real-error checks follow the CPython 3.13 socket module's parsing; the errors
   they leave to the real call are the ones its `getsockaddrarg()`, `getaddrinfo()` and `getnameinfo()`
   raise, which have the same order on 3.11 to 3.14 as far as their source shows, but were run on 3.13 only.
 - The remote address an asyncio datagram endpoint was made with is handed to the socket as given. When
@@ -225,17 +238,25 @@ before the first one activated.
   `str` subclass in it is checked as what it holds but looked up as what its `encode()` returns.
 - Real-error parity covers the errors above only. An address of another family (`AF_PACKET`,
   `AF_NETLINK`, ...) that the real socket would reject, an `AF_UNIX` path too long for the platform
-  (`OSError`), a host with an embedded NUL, which the socket methods and `gethostbyname()` refuse (`TypeError`), a `getnameinfo()` sockaddr
+  (`OSError`), an ASCII host that `gethostbyname()`, `gethostbyname_ex()`, `gethostbyaddr()` or
+  `getfqdn()` may refuse as they encode it with the idna codec (a label over 63 characters; not run, so
+  left checked), a `getnameinfo()` sockaddr
   whose host is a name (it resolves only numeric hosts: `gaierror`) or whose length does not fit the
   address family (`OSError`), and an `int` `getaddrinfo()` port the platform's C `long` cannot hold
   (CPython 3.13 hands it to the C library, which may refuse it with `gaierror`; older versions may raise
   `OverflowError`; it is left checked so that no version hands such a lookup on unchecked) are still
   reported as violations where the size forbids the destination.
-- A datagram held back by a full buffer is recognised by its socket and its very address object. A
-  transport closed with a datagram still in its buffer leaves that address held until the blocker is
-  deactivated: a later send through that socket to that same object is not checked a second time while
-  it names the host and port that were checked. Once it names another (a bytearray host changed in
-  place), or cannot be compared, it is checked as a new send.
+- A datagram held back by a full buffer is recognised by its socket, its very address object and its
+  very data object. A transport closed with a datagram still in its buffer leaves that datagram held
+  until the blocker is deactivated: a later send of that same data object through that socket to that
+  same address object is not checked a second time while the address names the host and port that were
+  checked and the data holds the same bytes. Once the address names another (a bytearray host changed in
+  place), or cannot be compared, it is checked as a new send. Data with no buffer (`sendmsg()`'s list of
+  buffers) is recognised by its identity alone. At most 256 datagrams are held at once: past that the
+  oldest is let go, and if it is ever sent it is checked, and in WARN mode recorded, a second time.
+- A numeric address of the other family, which glibc refuses without a lookup (musl too, by its source;
+  not run), is passed to the real socket unchecked when its port or flowinfo is out of range. Another C
+  library could look it up first (not run: CI runs on Linux with glibc).
 
 ### Connection Interception
 

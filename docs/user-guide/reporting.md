@@ -95,6 +95,11 @@ A test with no recorded duration is listed with `n/a` in the duration column, no
 phase never ran, or one whose duration an xdist worker sent and the controller dropped because no real run
 can have it (negative, not finite, or longer than a year).
 
+The Status column says `Pass` (or `SLOW`, past the size's time limit) only for a test that passed. A
+skipped test says `SKIP`, whether a skip mark, a `pytest.skip()` in a fixture or one in the test skipped
+it; a test whose setup or teardown raised says `ERROR` (a test whose call failed stays `FAIL`); a failed
+one says `FAIL`. The JSON report's `status` is `passed`, `failed`, `skipped` or `error` the same way.
+
 ## Timing Violation Reports
 
 When tests exceed their time limits, detailed violation information is provided:

@@ -259,6 +259,27 @@ class DescribeTestSizeReport:
             f'{"test_c.py::test_unsized":40} unsized  n/a      Pass',
         ]
 
+    def it_shows_a_skipped_or_errored_test_as_skip_or_error(self, mocker: MockerFixture) -> None:
+        """A skipped test is SKIP and one whose setup or teardown errored is ERROR, neither Pass nor FAIL (#58).
+
+        Only a skip is left out of red: an error is not a pass.
+        """
+        report = TestSizeReport()
+        report.add_test('test_a.py::test_skipped', TestSize.SMALL, None, 'skipped')
+        report.add_test('test_b.py::test_errored', TestSize.SMALL, None, 'error')
+        report.add_test('test_c.py::test_unsized_skipped', None, None, 'skipped')
+        report.add_test('test_d.py::test_unsized_errored', None, None, 'error')
+        reporter = mocker.Mock()
+
+        report.write_detailed_report(reporter)
+
+        assert [(call.args[0], call.kwargs) for call in reporter.write_line.call_args_list][2:] == [
+            (f'{"test_a.py::test_skipped":40} small    n/a      SKIP', {}),
+            (f'{"test_b.py::test_errored":40} small    n/a      ERROR', {'red': True}),
+            (f'{"test_c.py::test_unsized_skipped":40} unsized  n/a      SKIP', {}),
+            (f'{"test_d.py::test_unsized_errored":40} unsized  n/a      ERROR', {'red': True}),
+        ]
+
     def it_handles_empty_report(self) -> None:
         """Test that reports handle empty data correctly."""
         report = TestSizeReport()
