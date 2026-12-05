@@ -3364,6 +3364,8 @@ class DescribeSocketPatchingNetworkBlockerHeldDatagramsAcrossThreads:
 
         The oldest datagram was let go with the lock held, so its finalizer ran there, and the send it
         waited for, on another thread, could not take the lock.
+
+        PASSES ON BASE: the base held no lock; it fails with the lock held while the datagram is let go.
         """
         violations: list[str] = []
         still_sending: list[bool] = []
