@@ -2198,6 +2198,43 @@ class DescribeSocketPatchingNetworkBlockerDatagramsSentAgain:
         assert violations == ['Attempted network connection to 127.0.0.1:53']
         assert sock.sent == [('sendto', (b'x', address))]  # type: ignore[attr-defined]
 
+    def it_checks_a_held_address_again_once_its_host_was_changed(self) -> None:
+        """Verify the held address object is a new send once its bytearray host names another host.
+
+        The address object is the caller's: skipping the check by identity alone sent this to a host no
+        check had seen.
+
+        PASSES ON BASE: every send was checked there; it fails with the hold taken by identity alone.
+        """
+        violations: list[str] = []
+        host = bytearray(b'127.0.0.1')
+        address = (host, 53)
+
+        with _warn_blocker_over_full_once_socket(violations):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            with pytest.raises(BlockingIOError):
+                sock.sendto(b'x', address)
+            host[:] = b'203.0.113.9'
+            sock.sendto(b'x', address)
+
+        assert violations == [
+            'Attempted network connection to 127.0.0.1:53',
+            'Attempted network connection to 203.0.113.9:53',
+        ]
+
+    def it_records_a_datagram_to_a_bytearray_host_sent_again_once(self) -> None:
+        """Verify an unchanged bytearray host is still the same datagram when it is sent again."""
+        violations: list[str] = []
+        address = (bytearray(b'127.0.0.1'), 53)
+
+        with _warn_blocker_over_full_once_socket(violations):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            with pytest.raises(BlockingIOError):
+                sock.sendto(b'x', address)
+            sock.sendto(b'x', address)
+
+        assert violations == ['Attempted network connection to 127.0.0.1:53']
+
     def it_still_records_a_send_to_an_address_that_only_equals_the_one_held(self) -> None:
         """Verify a send to an equal address object that is not the held one is a send of its own, and is recorded.
 

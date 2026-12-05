@@ -262,8 +262,9 @@ class _Activation:
         """Start a live activation that has replaced nothing yet."""
         self.live = True
         self.replaced: dict[tuple[str, str], object] = {}
-        # The (socket, address) of each datagram this activation checked that was not sent yet: see hold().
-        self.pending: list[tuple[object, object]] = []
+        # The (socket, address, what the address named) of each datagram this activation checked that
+        # was not sent yet: see hold().
+        self.pending: list[tuple[object, object, object]] = []
 
     @contextlib.contextmanager
     def resolving(self) -> Iterator[None]:
@@ -313,27 +314,46 @@ class _Activation:
             for activation, sent_through, addresses in getattr(_SENDING, 'calls', ())
         )
 
-    def hold(self, sock: object, address: object) -> None:
-        """Record that a datagram sock is to send to address, which this activation checked, was not sent yet.
+    def hold(self, sock: object, address: object, checked: object) -> None:
+        """Record that a datagram sock is to send to address, checked by this activation as checked, was not sent yet.
 
         asyncio's selector datagram transport keeps a datagram its socket could not take at once (its
         buffer was full) and sends it later from the event loop, and loop.sock_sendto() retries a send
         that raised BlockingIOError: the same datagram, sent through the same socket to the very same
         address object. Its check was made; a WARN-mode send was recorded once more.
-        """
-        self.pending.append((sock, address))
 
-    def take_held(self, sock: object, address: object) -> bool:
-        """Return True, and forget it, when a datagram through sock to address (the very object) is held.
+        What the address named when it was checked is kept beside it: the object is the caller's, and
+        a bytearray host in it can be changed before the datagram is sent again.
+        """
+        self.pending.append((sock, address, _frozen_address(checked)))
+
+    def take_held(self, sock: object, address: object, checked: object) -> bool:
+        """Forget a datagram held through sock to address (the very object); True when it still names what was checked.
 
         By identity: an address that only equals a held one (a tuple subclass can say it equals any) is
-        a different send, and is checked.
+        a different send, and is checked. So is the held object itself once it names another
+        destination than the one checked (checked is what it names now), or one that cannot be compared.
         """
-        for index, (held_sock, held_address) in enumerate(self.pending):
+        for index, (held_sock, held_address, held_as) in enumerate(self.pending):
             if held_sock is sock and held_address is address:
                 del self.pending[index]
-                return True
+                return held_as is not None and held_as == _frozen_address(checked)
         return False
+
+
+def _frozen_address(address: object) -> object:
+    """Return address as a value that can neither change nor lie about itself, or None when it has no such form.
+
+    Exact str, bytes and int values, and exact tuples of them; a bytearray as the bytes it holds now.
+    """
+    if type(address) is bytearray:
+        return bytes(address)
+    if type(address) in (str, bytes, int):
+        return address
+    if type(address) is tuple:
+        parts = tuple(_frozen_address(part) for part in address)
+        return None if any(part is None for part in parts) else parts
+    return None
 
 
 def _activation_of(obj: object) -> _Activation | None:
@@ -973,7 +993,7 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
                 result = target(*args, **kwargs)
             if holds:
                 for held in _buffered_addresses(obj, addresses)[buffered:]:
-                    activation.hold(sock, held)
+                    activation.hold(sock, held, held)
             return result
 
         return patched_method
@@ -1210,14 +1230,17 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
         by that transport.
         """
         address = args[index]
+        family = getattr(sock, 'family', None)
         sending = activation.is_sending(sock, address)
-        held = not sending and activation.take_held(sock, address)
-        checked = self._check_socket_connect(getattr(sock, 'family', None), address, check=not (sending or held))
+        # What the address names now, read once: a held one skips the check only while it names what was checked.
+        checked = self._check_socket_connect(family, address, check=False)
+        if not sending and not activation.take_held(sock, address, checked):
+            checked = self._check_socket_connect(family, checked)
         try:
             return send(*args[:index], checked, *args[index + 1 :])
         except (BlockingIOError, InterruptedError):
             if not sending:
-                activation.hold(sock, address)
+                activation.hold(sock, address, checked)
             raise
 
     def _create_patched_socket_class(self, activation: _Activation, original_socket: type) -> type:

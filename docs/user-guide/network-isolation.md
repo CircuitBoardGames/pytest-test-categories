@@ -174,7 +174,8 @@ are read as the real socket reads them: an object whose `__class__` claims to be
 `bytearray` or `tuple` is none of them, and gets the real `TypeError`. A port too large for a C int
 (`2**40`) gets the real `OverflowError` the same way. A port outside 0-65535
 (`connect(('127.0.0.1', 70000))`) and an IPv6 flowinfo above 20 bits (`connect(('::1', 9, 2**20))`) get
-it too when the host is a numeric address, but the real socket resolves the host before it checks those
+it too when the host is a numeric address as `inet_pton` reads one (`127.1` or a scoped `fe80::1%lo` is
+not, and is checked as a name), but the real socket resolves the host before it checks those
 ranges: `connect(('example.com', 70000))` looks `example.com` up first, so it is checked as that host
 and refused where the size forbids it. An `AF_UNIX` path given as any bytes-like object (a
 `memoryview`, say) is reported as the path it holds.
@@ -211,7 +212,7 @@ before the first one activated.
   3.14 on Linux. The proactor transport is tested over a stand-in for its `sendto()` only: no test runs a
   real proactor event loop, which is Windows-only.
 - Not run by any test, so not known to work: the rest of the suite on CPython 3.11, 3.12 and 3.14 (only
-  CI's per-version job runs there, and only the network blocker's tests); a real proactor loop (it
+  CI's per-version job runs there, and only the external-systems tests and the network blocker's); a real proactor loop (it
   needs Windows, and no Windows runner is configured); uvloop (not a dependency, and its transports are
   not patched: see above); a real TLS handshake (the `SSLSocket` tests wrap a socket without one, since
   the check runs in `_real_connect()` before any handshake starts, and a handshake needs certificates
@@ -231,8 +232,9 @@ before the first one activated.
   reported as violations where the size forbids the destination.
 - A datagram held back by a full buffer is recognised by its socket and its very address object. A
   transport closed with a datagram still in its buffer leaves that address held until the blocker is
-  deactivated: a later send through that socket to that same object is not checked a second time (it
-  was checked once, under the same rules).
+  deactivated: a later send through that socket to that same object is not checked a second time while
+  it names the host and port that were checked. Once it names another (a bytearray host changed in
+  place), or cannot be compared, it is checked as a new send.
 
 ### Connection Interception
 
