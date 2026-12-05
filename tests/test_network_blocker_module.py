@@ -777,6 +777,12 @@ class _EncodesElsewhere(str):
         return b'93.184.216.34'
 
 
+class _EncodesElsewhereAndEqualsStr(_EncodesElsewhere, metaclass=_EqualsAnyType):
+    """An _EncodesElsewhere whose type also answers == str."""
+
+    __slots__ = ()
+
+
 EXTERNAL_HOST = '93.184.216.34'
 
 # Hosts holding EXTERNAL_HOST that tell anything asking them it is a local one.
@@ -1877,13 +1883,15 @@ class DescribeSocketPatchingNetworkBlockerHostSubclasses:
         assert sock.sent == []
 
     @pytest.mark.parametrize('call_name', CALLS_WITH_DESTINATION)
-    def it_hands_the_real_socket_the_host_it_checked(self, call_name: str) -> None:
+    @pytest.mark.parametrize('host_class', [_EncodesElsewhere, _EncodesElsewhereAndEqualsStr])
+    def it_hands_the_real_socket_the_host_it_checked(self, call_name: str, host_class: type[str]) -> None:
         """Verify the real method gets a plain str holding the loopback host that was checked, not the subclass."""
         with _blocker_over_recording_socket(TestSize.MEDIUM):
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            CALLS_WITH_DESTINATION[call_name](sock, (_EncodesElsewhere('127.0.0.1'), 53))
+            CALLS_WITH_DESTINATION[call_name](sock, (host_class('127.0.0.1'), 53))
 
-        assert _host_types_handed_on([args for _, args in sock.sent]) == [str]
+        # By identity: a type that answers == str to anything would pass a comparison by equality.
+        assert [kind is str for kind in _host_types_handed_on([args for _, args in sock.sent])] == [True]
         assert [method for method, _ in sock.sent] == [call_name.removesuffix('_with_flags')]
 
     @pytest.mark.parametrize('call_name', SSL_CALLS_WITH_DESTINATION)
