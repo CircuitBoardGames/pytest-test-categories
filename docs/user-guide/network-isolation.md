@@ -109,7 +109,10 @@ The following network entry points are intercepted:
   transport made with `remote_addr` sends to the address `connect()` already checked; with
   `allow_broadcast=True` asyncio does not connect the socket, so that address is checked at each `sendto()`.
   `sendto(data, other)` on such an endpoint gets asyncio's own `ValueError: Invalid address` (it sends
-  nothing), and a send in WARN mode is recorded once, not once by the transport and again by its socket
+  nothing), and a send in WARN mode is recorded once, not once by the transport and again by its socket.
+  That holds for a datagram the socket could not take at once (its buffer was full), which the transport
+  keeps and the event loop sends later, and for the send `loop.sock_sendto()` (or any caller) makes again
+  after `BlockingIOError`, through the same socket to the very same address object
 - `socket.getaddrinfo`, `gethostbyname`, `gethostbyname_ex`, `getnameinfo`, `gethostbyaddr`, `getfqdn` -
   name resolution. Small tests may call none of them; medium tests may resolve `localhost` or a
   loopback address only. `getfqdn()` with no name (or `''`, `'0.0.0.0'`, `'::'`) names the local
@@ -121,7 +124,12 @@ The following network entry points are intercepted:
   refuses before it looks anything up (`getfqdn(None)`, `gethostbyname(123)`, a bytearray
   host for `getaddrinfo()`), or arguments that do not fit its parameters (`getaddrinfo('example.com')`
   with no port, `getnameinfo(sockaddr)` with no flags, `gethostbyname('example.com', 'x')`), gets the
-  resolver's own `TypeError` or `AttributeError` at every size
+  resolver's own `TypeError` or `AttributeError` at every size. So does a number it cannot parse:
+  a `getaddrinfo()` family, type, proto or flags that is not an integer (`TypeError`) or does not fit a
+  C int (`flags=2**40`; `OverflowError`), a `getaddrinfo()` port that is not an `int`, `str`, `bytes`
+  or `None` (`OSError: Int or String expected`), and a `getnameinfo()` flags, sockaddr port, flowinfo or
+  scope_id of the wrong type, a flags or port outside a C int, or a flowinfo above 20 bits. A number with
+  `__index__` is read once and handed on as the `int` it gave
 - `ssl.SSLSocket._real_connect` (which `connect()` and `connect_ex()` call) and `sendto` - a socket wrapped with
   `SSLContext.wrap_socket()` and then connected. `SSLSocket` subclasses the socket class bound when
   `ssl` was imported, not the patched one, so these are patched on `SSLSocket` itself. `sendto()` is
@@ -159,10 +167,16 @@ numpy integer, say) is read once, and handed on as the `int` it gave.
 A call the real socket rejects with `TypeError` before it reaches the network is passed to it
 unchecked, so the caller gets that `TypeError` at every size, not a violation: an IP address that is
 not a tuple, has the wrong length, or has a host that is not `str`/`bytes`/`bytearray` or a port
-that is not an integer (`sendto(data, 0)`, `connect(('127.0.0.1',))`), an `AF_UNIX` address that is
-neither a `str` nor bytes-like (`connect(123)`, `connect(None)`), an address passed by keyword to a
-plain socket, and missing or extra arguments. A port outside 0-65535 (`connect(('127.0.0.1', 70000))`)
-gets the real `OverflowError` the same way. An `AF_UNIX` path given as any bytes-like object (a
+(or IPv6 flowinfo or scope_id) that is not an integer (`sendto(data, 0)`, `connect(('127.0.0.1',))`,
+`connect(('::1', 9, 'x'))`), an `AF_UNIX` address that is neither a `str` nor bytes-like (`connect(123)`,
+`connect(None)`), an address passed by keyword to a plain socket, and missing or extra arguments. Types
+are read as the real socket reads them: an object whose `__class__` claims to be a `str`, `bytes`,
+`bytearray` or `tuple` is none of them, and gets the real `TypeError`. A port too large for a C int
+(`2**40`) gets the real `OverflowError` the same way. A port outside 0-65535
+(`connect(('127.0.0.1', 70000))`) and an IPv6 flowinfo above 20 bits (`connect(('::1', 9, 2**20))`) get
+it too when the host is a numeric address, but the real socket resolves the host before it checks those
+ranges: `connect(('example.com', 70000))` looks `example.com` up first, so it is checked as that host
+and refused where the size forbids it. An `AF_UNIX` path given as any bytes-like object (a
 `memoryview`, say) is reported as the path it holds.
 
 ### Wrapper Lifetime
@@ -196,17 +210,29 @@ before the first one activated.
   `ssl.SSLSocket._real_connect`). CI runs the network blocker's tests on CPython 3.11, 3.12, 3.13 and
   3.14 on Linux. The proactor transport is tested over a stand-in for its `sendto()` only: no test runs a
   real proactor event loop, which is Windows-only.
-- A WARN-mode datagram an asyncio transport could not send at once (its socket's buffer was full) is
-  sent later from the event loop, where its socket's own check records it a second time.
+- Not run by any test, so not known to work: the rest of the suite on CPython 3.11, 3.12 and 3.14 (only
+  CI's per-version job runs there, and only the network blocker's tests); a real proactor loop (it
+  needs Windows, and no Windows runner is configured); uvloop (not a dependency, and its transports are
+  not patched: see above); a real TLS handshake (the `SSLSocket` tests wrap a socket without one, since
+  the check runs in `_real_connect()` before any handshake starts, and a handshake needs certificates
+  and a TLS server). The real-error checks follow the CPython 3.13 socket module's parsing; the errors
+  they leave to the real call are the ones its `getsockaddrarg()`, `getaddrinfo()` and `getnameinfo()`
+  raise, which have the same order on 3.11 to 3.14 as far as their source shows, but were run on 3.13 only.
 - The remote address an asyncio datagram endpoint was made with is handed to the socket as given. When
   that socket was made before the blocker activated, a host of a
   `str` subclass in it is checked as what it holds but looked up as what its `encode()` returns.
 - Real-error parity covers the errors above only. An address of another family (`AF_PACKET`,
   `AF_NETLINK`, ...) that the real socket would reject, an `AF_UNIX` path too long for the platform
-  (`OSError`), an IPv6 `flowinfo` out of range (`OverflowError`), a resolver number too large for a C
-  int (`getaddrinfo(host, port, flags=2**40)`, a `getnameinfo()` port of `2**40`), and resolver arguments of the
-  wrong type other than the host (`getaddrinfo(host, port, family='x')`) are still reported as
-  violations where the size forbids the destination.
+  (`OSError`), a host with an embedded NUL, which the socket methods and `gethostbyname()` refuse (`TypeError`), a `getnameinfo()` sockaddr
+  whose host is a name (it resolves only numeric hosts: `gaierror`) or whose length does not fit the
+  address family (`OSError`), and an `int` `getaddrinfo()` port the platform's C `long` cannot hold
+  (CPython 3.13 hands it to the C library, which may refuse it with `gaierror`; older versions may raise
+  `OverflowError`; it is left checked so that no version hands such a lookup on unchecked) are still
+  reported as violations where the size forbids the destination.
+- A datagram held back by a full buffer is recognised by its socket and its very address object. A
+  transport closed with a datagram still in its buffer leaves that address held until the blocker is
+  deactivated: a later send through that socket to that same object is not checked a second time (it
+  was checked once, under the same rules).
 
 ### Connection Interception
 

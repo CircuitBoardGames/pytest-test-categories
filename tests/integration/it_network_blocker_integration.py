@@ -853,6 +853,50 @@ async def _send_to_another_address_on_an_unconnected_remote(remote: tuple[str, i
         transport.close()
 
 
+class _FullOnceSocket(socket.socket):
+    """A real socket whose first sendto() finds its buffer full: it raises BlockingIOError and sends nothing.
+
+    Put under the blocker's socket class (it is socket.socket when the blocker activates), so the
+    blocker checks a send before this class refuses it, as the kernel refuses one with EAGAIN.
+    """
+
+    full = True
+
+    def sendto(self, data: object, *args: object) -> int:
+        if self.full:
+            self.full = False
+            raise BlockingIOError
+        return super().sendto(data, *args)  # type: ignore[call-overload,no-any-return]
+
+
+async def _send_one_datagram_after_a_full_buffer(address: tuple[str, int]) -> None:
+    """Send one datagram through an unconnected endpoint whose socket's buffer is full at first.
+
+    The transport keeps the datagram and sends it from the event loop once the socket is writable.
+    """
+    loop = asyncio.get_running_loop()
+    transport, _ = await loop.create_datagram_endpoint(asyncio.DatagramProtocol, family=socket.AF_INET)
+    try:
+        transport.sendto(b'x', address)
+        for _ in range(100):  # until the event loop has sent what the transport kept
+            if not transport._buffer:  # type: ignore[attr-defined]
+                break
+            await asyncio.sleep(0)
+    finally:
+        transport.close()
+
+
+async def _sock_sendto_after_a_full_buffer(address: tuple[str, int]) -> None:
+    """Send one datagram with loop.sock_sendto() on a socket whose buffer is full at first: asyncio retries it."""
+    loop = asyncio.get_running_loop()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setblocking(False)  # noqa: FBT003
+    try:
+        await loop.sock_sendto(sock, b'x', address)
+    finally:
+        sock.close()
+
+
 @pytest.mark.medium
 class DescribeSocketPatchingNetworkBlockerAsyncioDatagrams:
     """An asyncio datagram transport's sendto() raises the violation in its caller (#43).
@@ -949,6 +993,35 @@ class DescribeSocketPatchingNetworkBlockerAsyncioDatagrams:
             asyncio.run(send(address))
         finally:
             blocker.reset()
+
+        assert violations == [f'Attempted network connection to {address[0]}:{address[1]}']
+        server.settimeout(1.0)
+        assert server.recv(16) == b'x'
+
+    @pytest.mark.parametrize('send', [_send_one_datagram_after_a_full_buffer, _sock_sendto_after_a_full_buffer])
+    def it_records_a_warn_mode_datagram_a_full_buffer_kept_back_once_for_small_test(
+        self,
+        udp_localhost_server: tuple[socket.socket, tuple[str, int]],
+        send: Callable[[tuple[str, int]], Coroutine[object, object, None]],
+    ) -> None:
+        """Verify a WARN-mode datagram the socket could not take at once is one violation, and is sent (#57).
+
+        The transport's check recorded it, then the event loop sent it from the transport's buffer and its
+        socket's check recorded it again; loop.sock_sendto() retried the send, which was checked again too.
+        """
+        server, address = udp_localhost_server
+        violations: list[str] = []
+        socket_class = socket.socket
+        blocker = SocketPatchingNetworkBlocker()
+        blocker.violation_callback = lambda _kind, _nodeid, details, **_flags: violations.append(details)
+
+        try:
+            socket.socket = _FullOnceSocket  # type: ignore[misc]
+            blocker.activate(TestSize.SMALL, EnforcementMode.WARN)
+            asyncio.run(send(address))
+        finally:
+            blocker.reset()
+            socket.socket = socket_class  # type: ignore[misc]
 
         assert violations == [f'Attempted network connection to {address[0]}:{address[1]}']
         server.settimeout(1.0)

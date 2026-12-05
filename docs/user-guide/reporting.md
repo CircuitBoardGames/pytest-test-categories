@@ -91,6 +91,10 @@ Passed: 55, Failed: 0, Skipped: 0
 ========================================================================
 ```
 
+A test with no recorded duration is listed with `n/a` in the duration column, not `0.0s`: one whose call
+phase never ran, or one whose duration an xdist worker sent and the controller dropped because no real run
+can have it (negative, not finite, or longer than a year).
+
 ## Timing Violation Reports
 
 When tests exceed their time limits, detailed violation information is provided:

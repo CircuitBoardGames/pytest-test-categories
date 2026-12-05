@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import pytest
@@ -10,6 +11,9 @@ from pytest_test_categories import (
     TestSize,
     TestSizeReport,
 )
+
+if TYPE_CHECKING:
+    from pytest_mock import MockerFixture
 
 
 @pytest.mark.small
@@ -234,6 +238,26 @@ class DescribeTestSizeReport:
         assert '    Small: 1 test (33.33%)' in write_line_calls
         assert '    Medium: 1 test (33.33%)' in write_line_calls
         assert '    Unsized: 1 test (33.33%)' in write_line_calls
+
+    def it_lists_a_test_with_no_recorded_duration_as_n_a(self, mocker: MockerFixture) -> None:
+        """A test with no recorded duration is listed as n/a, not as a measured 0.0s (#57).
+
+        The xdist controller drops a worker duration no real run can have, so such a test has none: the
+        detailed report listed it as 0.0s.
+        """
+        report = TestSizeReport()
+        report.add_test('test_a.py::test_dropped', TestSize.SMALL, None, 'passed')
+        report.add_test('test_b.py::test_timed', TestSize.SMALL, 0.04, 'passed')
+        report.add_test('test_c.py::test_unsized', None, None, 'passed')
+        reporter = mocker.Mock()
+
+        report.write_detailed_report(reporter)
+
+        assert [call.args[0] for call in reporter.write_line.call_args_list][2:] == [
+            f'{"test_a.py::test_dropped":40} small    n/a      Pass',
+            f'{"test_b.py::test_timed":40} small    0.0s      Pass',
+            f'{"test_c.py::test_unsized":40} unsized  n/a      Pass',
+        ]
 
     def it_handles_empty_report(self) -> None:
         """Test that reports handle empty data correctly."""

@@ -864,7 +864,7 @@ class DescribeXdistWorkerDurationNoRunCanHave:
 
     @pytest.mark.parametrize('bad', _BAD_DURATIONS)
     def it_reports_and_suggests_without_the_bad_duration(self, pytester: pytest.Pytester, bad: str) -> None:
-        """The detailed report shows no recorded duration, and the suggestions have nothing to suggest from."""
+        """The detailed report shows no duration for the test (n/a, not 0.0s: #57), and there is nothing to suggest."""
         pytester.makeconftest(_TAMPER_CONFTEST.format(bad=bad))
         pytester.makepyfile(
             test_example="""
@@ -879,7 +879,7 @@ class DescribeXdistWorkerDurationNoRunCanHave:
         result = pytester.runpytest('-n', '2', '--test-size-report=detailed', '--test-categories-suggest')
 
         assert result.ret == pytest.ExitCode.OK
-        result.stdout.re_match_lines([r'test_example\.py::test_one \[SMALL\] +small +0\.0s +Pass$'])
+        result.stdout.re_match_lines([r'test_example\.py::test_one \[SMALL\] +small +n/a +Pass$'])
         # With the duration dropped the controller holds nothing about the test, so there is nothing to suggest.
         assert 'Test Categorization Suggestions' not in result.stdout.str()
 
@@ -993,7 +993,7 @@ class DescribeXdistWorkerReportDurationFromAMockedClock:
         result = pytester.runpytest('-n', '2', '--test-size-report=detailed', '--test-categories-suggest')
 
         assert result.ret == pytest.ExitCode.TESTS_FAILED
-        result.stdout.re_match_lines([r'test_example\.py::test_one \[SMALL\] +small +0\.0s +FAIL$'])
+        result.stdout.re_match_lines([r'test_example\.py::test_one \[SMALL\] +small +n/a +FAIL$'])
         assert 'Test Categorization Suggestions' not in result.stdout.str()
 
 

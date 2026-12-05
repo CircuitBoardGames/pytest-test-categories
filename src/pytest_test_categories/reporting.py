@@ -33,6 +33,15 @@ def _default_sized_tests() -> defaultdict[TestSize, list[str]]:
     return defaultdict(list)
 
 
+def _format_duration(duration: float | None) -> str:
+    """Render a duration for the detailed report: 'n/a' when none was recorded, not a measured 0.0s.
+
+    A test has none when its call phase never ran, or when the xdist controller dropped the duration a
+    worker sent because no real run can have it (see xdist_compat.MAX_WORKER_DURATION_SECONDS).
+    """
+    return 'n/a' if duration is None else f'{duration:.1f}s'
+
+
 class BaselineViolation(BaseModel):
     """Record of a performance baseline violation.
 
@@ -182,13 +191,13 @@ class TestSizeReport(BaseModel):
         """Write sized tests to the detailed report."""
         for size in TestSize:
             for nodeid in sorted(self.sized_tests[size]):
-                duration = self.test_durations.get(nodeid, 0.0)
+                duration = _format_duration(self.test_durations.get(nodeid))
                 outcome = self.test_outcomes.get(nodeid, 'unknown')
 
                 exceeds_limit = self.exceeds_time_limit(nodeid, size)
                 status = 'FAIL' if outcome != 'passed' else 'SLOW' if exceeds_limit else 'Pass'
 
-                line = f'{nodeid:40} {size.name.lower():8} {duration:.1f}s      {status}'
+                line = f'{nodeid:40} {size.name.lower():8} {duration}      {status}'
                 if exceeds_limit or outcome != 'passed':
                     terminalreporter.write_line(line, red=True)
                 else:
@@ -197,11 +206,11 @@ class TestSizeReport(BaseModel):
     def _write_unsized_tests_to_report(self, terminalreporter: pytest.TerminalReporter) -> None:
         """Write unsized tests to the detailed report."""
         for nodeid in sorted(self.unsized_tests):
-            duration = self.test_durations.get(nodeid, 0.0)
+            duration = _format_duration(self.test_durations.get(nodeid))
             outcome = self.test_outcomes.get(nodeid, 'unknown')
             status = 'FAIL' if outcome != 'passed' else 'Pass'
 
-            line = f'{nodeid:40} unsized  {duration:.1f}s      {status}'
+            line = f'{nodeid:40} unsized  {duration}      {status}'
             if outcome != 'passed':
                 terminalreporter.write_line(line, red=True)
             else:

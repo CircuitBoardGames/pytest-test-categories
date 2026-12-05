@@ -34,15 +34,21 @@ without ever calling connect(). All four go through one check, with the same rul
       that is not a (host, port) tuple on a socket without an IP family: not provably local, so
       SMALL and MEDIUM block it and LARGE/XLARGE allow it.
 A call the real method rejects before it reaches the network (an IP address of the wrong shape or
-types, a port outside 0-65535, an AF_UNIX address that is neither a str nor bytes-like, missing or
+types, a port outside a C int, a port outside 0-65535 or an IPv6 flowinfo above 20 bits with a host
+it resolves without a lookup, an AF_UNIX address that is neither a str nor bytes-like, missing or
 extra arguments) is passed to it unchecked, so the caller gets that TypeError or OverflowError at
-every size. The resolvers do the same for a host argument they reject, and for arguments that do
-not fit their parameters. So does an asyncio datagram transport's sendto() to an address other than
-the remote one it was made with (ValueError).
+every size. The resolvers do the same for a host argument they reject, for numbers they cannot parse,
+and for arguments that do not fit their parameters. So does an asyncio datagram transport's sendto()
+to an address other than the remote one it was made with (ValueError). Types are read as the real
+socket reads them, from the object's type: a __class__ that claims str, bytes or tuple is ignored.
 
 What is checked is what the real call gets: a host of a str subclass is handed on as the plain str
 it holds (the real socket and resolvers would look it up as what its own encode() returns), and a
-port with __index__ as the int it gave, asked once.
+port, flowinfo, scope_id or resolver number with __index__ as the int it gave, asked once.
+
+A WARN-mode datagram is recorded once even when a full socket buffer holds it back: asyncio's selector
+transport sends it later from the event loop, and loop.sock_sendto() sends it again after BlockingIOError,
+through the same socket to the same address object, which is then not checked again.
 
 A wrapper enforces only while the activation that installed it lasts: one a caller kept (`from
 socket import getaddrinfo` during a test), or a socket made during the test, delegates unchecked
@@ -76,6 +82,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import inspect
 import operator
 import os
 import socket
@@ -111,56 +118,70 @@ from pytest_test_categories.types import TestSize
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterable,
         Iterator,
     )
 
 
 # The parameters of each resolver, as the real one takes them (the C resolvers take theirs
-# positionally only), each returning the argument the call is about: the host, or getnameinfo()'s
-# sockaddr. A call that does not fit them is the TypeError the real resolver raises before any lookup.
-def _getaddrinfo_host(  # noqa: PLR0913 - getaddrinfo()'s own parameters
+# positionally only), each returning the arguments of a call in that order: the first is the one the
+# call is about, the host or getnameinfo()'s sockaddr. A call that does not fit them is the TypeError
+# the real resolver raises before any lookup.
+def _getaddrinfo_arguments(  # noqa: PLR0913 - getaddrinfo()'s own parameters
     host: object,
-    port: object,  # noqa: ARG001
-    family: object = 0,  # noqa: ARG001
-    type: object = 0,  # noqa: A002, ARG001
-    proto: object = 0,  # noqa: ARG001
-    flags: object = 0,  # noqa: ARG001
-) -> object:
-    """Return the host of a getaddrinfo(host, port, family=0, type=0, proto=0, flags=0) call."""
-    return host
+    port: object,
+    family: object = 0,
+    type: object = 0,  # noqa: A002
+    proto: object = 0,
+    flags: object = 0,
+) -> tuple[object, ...]:
+    """Return the arguments of a getaddrinfo(host, port, family=0, type=0, proto=0, flags=0) call."""
+    return host, port, family, type, proto, flags
 
 
-def _positional_host(host: object, /) -> object:
-    """Return the host of a gethostbyname(), gethostbyname_ex() or gethostbyaddr() call."""
-    return host
+def _positional_host(host: object, /) -> tuple[object, ...]:
+    """Return the arguments of a gethostbyname(), gethostbyname_ex() or gethostbyaddr() call."""
+    return (host,)
 
 
-def _getnameinfo_sockaddr(sockaddr: object, flags: object, /) -> object:  # noqa: ARG001
-    """Return the sockaddr of a getnameinfo(sockaddr, flags) call."""
-    return sockaddr
+def _getnameinfo_arguments(sockaddr: object, flags: object, /) -> tuple[object, ...]:
+    """Return the arguments of a getnameinfo(sockaddr, flags) call."""
+    return sockaddr, flags
 
 
-def _getfqdn_name(name: object = '') -> object:
-    """Return the name of a getfqdn(name='') call: getfqdn() means getfqdn('')."""
-    return name
+def _getfqdn_name(name: object = '') -> tuple[object, ...]:
+    """Return the arguments of a getfqdn(name='') call: getfqdn() means getfqdn('')."""
+    return (name,)
 
 
 # Name resolution entry points on the socket module. None of these construct a socket.socket, so
 # none were reached by patching that class. gethostbyaddr() looks an address or name up (a reverse
 # lookup for an address), and getfqdn() resolves through gethostbyaddr().
-_RESOLVER_HOSTS: dict[str, Callable[..., object]] = {
-    'getaddrinfo': _getaddrinfo_host,
+_RESOLVER_PARAMETERS: dict[str, Callable[..., tuple[object, ...]]] = {
+    'getaddrinfo': _getaddrinfo_arguments,
     'gethostbyname': _positional_host,
     'gethostbyname_ex': _positional_host,
-    'getnameinfo': _getnameinfo_sockaddr,
+    'getnameinfo': _getnameinfo_arguments,
     'gethostbyaddr': _positional_host,
     'getfqdn': _getfqdn_name,
 }
-_RESOLVER_NAMES = tuple(_RESOLVER_HOSTS)
+_RESOLVER_NAMES = tuple(_RESOLVER_PARAMETERS)
+
+# The name of each resolver parameter, by position: a call may pass getaddrinfo()'s and getfqdn()'s by keyword.
+_RESOLVER_PARAMETER_NAMES: dict[str, tuple[str, ...]] = {
+    name: tuple(inspect.signature(parameters).parameters) for name, parameters in _RESOLVER_PARAMETERS.items()
+}
+
+# The position of getaddrinfo()'s port, and of the numbers after it (family, type, proto and flags).
+_GETADDRINFO_PORT_INDEX = 1
+_GETADDRINFO_NUMBERS = slice(2, 6)
+
+# The position of getnameinfo()'s flags.
+_GETNAMEINFO_FLAGS_INDEX = 1
 
 # The host types each resolver takes. Any other type is refused by the real resolver before it looks
 # anything up: TypeError from the C resolvers, AttributeError from getfqdn() (which strips it).
-# getnameinfo() takes a sockaddr tuple instead: see _resolver_rejects().
+# getnameinfo() takes a sockaddr tuple instead: see _read_getnameinfo_sockaddr().
 _RESOLVER_HOST_TYPES: dict[str, tuple[type, ...]] = {
     'getaddrinfo': (type(None), str, bytes),
     'gethostbyname': (str, bytes, bytearray),
@@ -186,8 +207,24 @@ _MAX_IP_ADDRESS_LENGTH: dict[int, int] = {socket.AF_INET: 2, socket.AF_INET6: 4}
 # The host types the real socket accepts in an IP address tuple (anything else is a TypeError).
 _IP_HOST_TYPES = (str, bytes, bytearray)
 
-# The highest port of an IP address. The real socket rejects a port outside 0-65535 with OverflowError.
+# The highest port of an IP address. The real socket rejects a port outside 0-65535 with OverflowError,
+# but only after it has resolved the host: see _raises_before_network().
 _MAX_PORT = 0xFFFF
+
+# The range of a C int. The real socket and resolvers parse each of their numbers but an IPv6 address's
+# flowinfo and scope_id into one, and refuse a value outside it with OverflowError before anything else.
+_C_INT_MIN = -(2**31)
+_C_INT_MAX = 2**31 - 1
+
+# An IPv6 flowinfo and scope_id are parsed as an unsigned C int, which keeps the low 32 bits of any int.
+# A flowinfo above 20 bits is then refused with OverflowError, after the host is resolved; scope_id never is.
+_C_UINT_MASK = 0xFFFFFFFF
+_MAX_FLOWINFO = 0xFFFFF
+_FLOWINFO_INDEX = 2
+
+# Hosts the real socket turns into an address without a lookup, besides a numeric address: '' (the
+# wildcard address) and '<broadcast>'.
+_HOSTS_SET_WITHOUT_LOOKUP = frozenset({'', '<broadcast>'})
 
 # sendto(data, address) and sendto(data, flags, address): the argument counts after data that name a
 # destination. Any other count is a TypeError the real sendto() raises.
@@ -207,6 +244,10 @@ _WRAPPER_ORIGINAL = '_pytest_test_categories_original'
 _RESOLVING = threading.local()
 _SENDING = threading.local()
 
+# What a resolver wrapper hands on in place of the host when the real resolver refuses the call before
+# it looks anything up: the call is passed to it unchecked.
+_REFUSED = object()
+
 
 class _Activation:
     """One activate() of a blocker, until its deactivate() or reset().
@@ -221,6 +262,8 @@ class _Activation:
         """Start a live activation that has replaced nothing yet."""
         self.live = True
         self.replaced: dict[tuple[str, str], object] = {}
+        # The (socket, address) of each datagram this activation checked that was not sent yet: see hold().
+        self.pending: list[tuple[object, object]] = []
 
     @contextlib.contextmanager
     def resolving(self) -> Iterator[None]:
@@ -270,6 +313,28 @@ class _Activation:
             for activation, sent_through, addresses in getattr(_SENDING, 'calls', ())
         )
 
+    def hold(self, sock: object, address: object) -> None:
+        """Record that a datagram sock is to send to address, which this activation checked, was not sent yet.
+
+        asyncio's selector datagram transport keeps a datagram its socket could not take at once (its
+        buffer was full) and sends it later from the event loop, and loop.sock_sendto() retries a send
+        that raised BlockingIOError: the same datagram, sent through the same socket to the very same
+        address object. Its check was made; a WARN-mode send was recorded once more.
+        """
+        self.pending.append((sock, address))
+
+    def take_held(self, sock: object, address: object) -> bool:
+        """Return True, and forget it, when a datagram through sock to address (the very object) is held.
+
+        By identity: an address that only equals a held one (a tuple subclass can say it equals any) is
+        a different send, and is checked.
+        """
+        for index, (held_sock, held_address) in enumerate(self.pending):
+            if held_sock is sock and held_address is address:
+                del self.pending[index]
+                return True
+        return False
+
 
 def _activation_of(obj: object) -> _Activation | None:
     """Return the activation that installed obj, or None when obj is no wrapper of this module.
@@ -300,7 +365,16 @@ def _mark_wrapper(wrapper: Any, activation: _Activation, original: object) -> No
     setattr(wrapper, _WRAPPER_ORIGINAL, original)
 
 
-def _exact(value: object) -> object:
+def _is_a(value: object, types: type | tuple[type, ...]) -> bool:
+    """Return True when value's type is one of types or a subclass of one.
+
+    Read from the type, as the real socket and resolvers read it (PyUnicode_Check() and its kin), and
+    not with isinstance(), which also believes what an object's __class__ says it is.
+    """
+    return issubclass(type(value), types)
+
+
+def _exact(value: Any) -> object:  # noqa: ANN401 - any object a caller passed
     """Return a str, bytes or bytearray as an object of exactly that type with the same contents.
 
     Anything else, and a value that is exactly a str or bytes, is returned unchanged. A subclass's own
@@ -309,24 +383,44 @@ def _exact(value: object) -> object:
     it up as what the object's own encode() returns; so the exact value checked is also the one the
     wrappers hand to the real call. A bytearray is always copied: it can change between the check and
     the call. The type is compared by identity: a metaclass can make a subclass equal to str.
+    An object whose __class__ only claims one of these types is none of them, and is returned unchanged.
     """
     if type(value) is str or type(value) is bytes:
         return value
-    if isinstance(value, str):
+    if _is_a(value, str):
         return str.__str__(value)
-    if isinstance(value, bytes):
+    if _is_a(value, bytes):
         return bytes.__bytes__(value)
-    if isinstance(value, bytearray):
+    if _is_a(value, bytearray):
         return bytearray.copy(value)
     return value
 
 
 def _host_text(host: object) -> object:
     """Return a host as the text the real socket resolves (a bytes host decoded), anything else unchanged."""
-    host = _exact(host)
-    if isinstance(host, (bytes, bytearray)):
-        return bytes(host).decode('ascii', errors='replace')
-    return host
+    exact: Any = _exact(host)
+    if _is_a(exact, (bytes, bytearray)):
+        return bytes(exact).decode('ascii', errors='replace')
+    return exact
+
+
+def _with_argument(
+    args: tuple[Any, ...], kwargs: dict[str, Any], index: int, name: str, value: object
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """Return args and kwargs with the parameter at index, called name, set to value, where the call passed it."""
+    if index < len(args):
+        return (*args[:index], value, *args[index + 1 :]), kwargs
+    return args, {**kwargs, name: value}
+
+
+def _index_or_none(value: object) -> int | None:
+    """Return the int value's __index__ gives, asked once, or None when its type has no __index__.
+
+    What the real socket and resolvers parse a number with: anything else is their TypeError.
+    """
+    if not hasattr(type(value), '__index__'):
+        return None
+    return operator.index(value)  # type: ignore[arg-type]
 
 
 def _replace_argument(
@@ -345,35 +439,73 @@ def _is_malformed_ip_address(family: int, address: object) -> bool:
     """Return True for an AF_INET/AF_INET6 address the real socket rejects with TypeError before any I/O.
 
     Only what the real socket provably rejects: not a tuple, a tuple of the wrong length, a host
-    that is not str, bytes or bytearray, or a port with no __index__. Anything it might accept
-    is checked as a destination.
+    that is not str, bytes or bytearray, or a port, flowinfo or scope_id with no __index__. Each
+    type is read as the real socket reads it: see _is_a(). Anything it might accept is checked as a
+    destination.
     """
-    if not isinstance(address, tuple):
+    if not _is_a(address, tuple):
         return True
     # tuple's own methods, as the real socket reads an address: a subclass may override __len__ and __getitem__.
-    if not _MIN_IP_ADDRESS_LENGTH <= tuple.__len__(address) <= _MAX_IP_ADDRESS_LENGTH[family]:
+    if not _MIN_IP_ADDRESS_LENGTH <= tuple.__len__(address) <= _MAX_IP_ADDRESS_LENGTH[family]:  # type: ignore[arg-type]
         return True
-    host, port = tuple.__getitem__(address, 0), tuple.__getitem__(address, 1)
-    return not isinstance(host, _IP_HOST_TYPES) or not hasattr(type(port), '__index__')
+    host, *numbers = tuple.__getitem__(address, slice(None))  # type: ignore[call-overload]
+    return not _is_a(host, _IP_HOST_TYPES) or not all(hasattr(type(number), '__index__') for number in numbers)
 
 
 def _exact_ip_address(address: tuple[Any, ...]) -> tuple[Any, ...]:
-    """Return a well-formed IP address with its host and port as the real socket reads them.
+    """Return a well-formed IP address with its host and numbers as the real socket reads them.
 
-    The host as _exact() returns it, and the port as the int its __index__ gives, read once here:
-    the real socket would ask again, and a port need not answer the same twice. The address itself
-    when both already are.
+    The host as _exact() returns it, and the port, flowinfo and scope_id as the ints their __index__
+    gives, read once here, in the real socket's order: the real socket would ask again, and a number
+    need not answer the same twice. A port outside a C int is where the real socket stops (with
+    OverflowError), so the numbers after it are left unread. The address itself when all already are.
     """
-    host, port = tuple.__getitem__(address, 0), tuple.__getitem__(address, 1)
-    exact_host, exact_port = _exact(host), operator.index(port)
-    if exact_host is host and exact_port is port:
+    items = tuple.__getitem__(address, slice(None))
+    exact: list[Any] = [_exact(items[0]), operator.index(items[1])]
+    if _C_INT_MIN <= exact[1] <= _C_INT_MAX:
+        exact.extend(operator.index(number) for number in items[2:])
+    else:
+        exact.extend(items[2:])
+    if all(new is old for new, old in zip(exact, items, strict=True)):
         return address
-    return (exact_host, exact_port, *tuple.__getitem__(address, slice(2, None)))
+    return tuple(exact)
+
+
+def _resolves_without_lookup(family: int, host: object) -> bool:
+    """Return True when the real socket turns host into an address of family without looking it up.
+
+    A numeric address of the family (what inet_pton() parses; an IPv6 address with a %scope is looked
+    up), and the names _HOSTS_SET_WITHOUT_LOOKUP lists. Any other host is resolved, and that is a lookup.
+    """
+    text = _host_text(host)
+    if text in _HOSTS_SET_WITHOUT_LOOKUP:
+        return True
+    try:
+        socket.inet_pton(family, text)  # type: ignore[arg-type]
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
+
+
+def _raises_before_network(family: int, address: tuple[Any, ...]) -> bool:
+    """Return True when the real socket refuses a well-formed, exact IP address before it reaches the network.
+
+    A port outside a C int is refused as the address is parsed (OverflowError). A port outside 0-65535
+    and an IPv6 flowinfo above 20 bits (of the 32 the socket keeps) are refused too (OverflowError), but
+    only after the host is resolved: for a host that has to be looked up, that lookup goes out first,
+    and is what a test's size may forbid, so the address is checked as usual then.
+    """
+    port = tuple.__getitem__(address, 1)
+    if not _C_INT_MIN <= port <= _C_INT_MAX:
+        return True
+    flowinfo = tuple.__getitem__(address, _FLOWINFO_INDEX) if tuple.__len__(address) > _FLOWINFO_INDEX else 0
+    out_of_range = not 0 <= port <= _MAX_PORT or flowinfo & _C_UINT_MASK > _MAX_FLOWINFO
+    return out_of_range and _resolves_without_lookup(family, tuple.__getitem__(address, 0))
 
 
 def _is_malformed_unix_address(address: object) -> bool:
     """Return True for an AF_UNIX address the real socket rejects with TypeError: neither a str nor bytes-like."""
-    if isinstance(address, str):
+    if _is_a(address, str):
         return False
     try:
         memoryview(address).release()  # type: ignore[arg-type]
@@ -450,6 +582,21 @@ _METHOD_DESTINATIONS: dict[tuple[str, str], Callable[..., tuple[object, object]]
     ('asyncio.proactor_events._ProactorDatagramTransport', 'sendto'): _datagram_transport_destination,
 }
 
+# The class methods that may keep a datagram they checked to send later, through their socket's sendto(): the
+# selector transport's sendto() buffers one its socket could not take at once, and _sendto_ready() sends it from
+# the event loop. See _Activation.hold(). The proactor transport sends without its socket's sendto().
+_HOLDING_METHODS = frozenset({('asyncio.selector_events._SelectorDatagramTransport', 'sendto')})
+
+
+def _buffered_addresses(transport: object, addresses: tuple[object, ...]) -> list[object]:
+    """Return the address of each datagram a selector transport's buffer holds that is one of addresses, by identity."""
+    return [
+        address
+        for _data, address in getattr(transport, '_buffer', ())
+        if any(address is candidate for candidate in addresses)
+    ]
+
+
 # The owner the socket module's own attributes (the class and the resolvers) are recorded under.
 _SOCKET_MODULE = 'socket'
 
@@ -472,7 +619,7 @@ def _describe_non_ip_address(family: int | None, address: object) -> str:
     """
     if family == _AF_UNIX and not _is_malformed_unix_address(address):
         # Read as the real socket reads it: a str as the string it holds, anything else as its bytes.
-        path = str.__str__(address) if isinstance(address, str) else os.fsdecode(memoryview(address).tobytes())  # type: ignore[arg-type]
+        path = str.__str__(address) if _is_a(address, str) else os.fsdecode(memoryview(address).tobytes())  # type: ignore[arg-type]
         # A leading NUL marks a Linux abstract-namespace name; '@' is the conventional spelling.
         label = f'@{path[1:]}' if path.startswith('\0') else path
         return f'{UNIX_SOCKET_LABEL_PREFIX}{label}'
@@ -481,23 +628,118 @@ def _describe_non_ip_address(family: int | None, address: object) -> str:
     return f'{family_name}:{address!r}'
 
 
-def _resolver_rejects(resolver_name: str, first_arg: object) -> bool:
-    """Return True when the real resolver refuses first_arg before it looks anything up.
+def _fits_c_int(value: int) -> bool:
+    """Return True when a C int holds value: the real socket and resolvers raise OverflowError for any other."""
+    return _C_INT_MIN <= value <= _C_INT_MAX
 
-    getnameinfo() takes a (host, port[, flowinfo[, scope_id]]) tuple whose host is a str and whose
-    port has __index__; every other resolver takes a host of the types _RESOLVER_HOST_TYPES lists.
-    Such a call is passed to the real resolver unchecked, so the caller gets its error, as it would
-    without the blocker, and not a violation for a lookup that never happens.
+
+def _read_resolver_call(
+    name: str, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[object, tuple[Any, ...], dict[str, Any]]:
+    """Return what a resolver call is about, and the arguments to hand the real resolver.
+
+    What it is about is the host as _exact() returns it, or getnameinfo()'s sockaddr with its host and
+    numbers so read; or _REFUSED when the real resolver refuses the call before it looks anything up:
+    arguments that do not fit its parameters, a host of a type it does not take, or a number it cannot
+    parse. Such a call is passed to it unchecked, so the caller gets its error (TypeError,
+    OverflowError, OSError or AttributeError), as it would without the blocker, and not a violation
+    for a lookup that never happens.
+
+    Each number is read as the real resolver reads it, in its order, and handed on as the int its
+    __index__ gave, asked once: a number need not answer the same twice. getaddrinfo() parses its
+    family, type, proto and flags as C ints before it reads its host, then takes a port that is an
+    int exactly, a str, bytes or None. getnameinfo() parses its flags as a C int, then its sockaddr:
+    a tuple of a str host, a C int port and an unsigned flowinfo and scope_id, and a flowinfo above
+    20 bits is refused before the host is read. Every other resolver takes a host of the types
+    _RESOLVER_HOST_TYPES lists. Types are read as the real resolver reads them: see _is_a().
     """
-    if resolver_name == 'getnameinfo':
-        return not (
-            isinstance(first_arg, tuple)
-            # tuple's own methods, as the real resolver reads a sockaddr: see _is_malformed_ip_address.
-            and _MIN_IP_ADDRESS_LENGTH <= tuple.__len__(first_arg) <= _MAX_IP_ADDRESS_LENGTH[socket.AF_INET6]
-            and isinstance(tuple.__getitem__(first_arg, 0), str)
-            and hasattr(type(tuple.__getitem__(first_arg, 1)), '__index__')
-        )
-    return not isinstance(first_arg, _RESOLVER_HOST_TYPES[resolver_name])
+    try:
+        arguments = _RESOLVER_PARAMETERS[name](*args, **kwargs)
+    except TypeError:
+        return _REFUSED, args, kwargs
+    names = _RESOLVER_PARAMETER_NAMES[name]
+
+    if name == 'getnameinfo':
+        refused, args, kwargs = _read_c_ints(arguments, names, [_GETNAMEINFO_FLAGS_INDEX], args, kwargs)
+        if refused:
+            return _REFUSED, args, kwargs
+        refused, sockaddr = _read_getnameinfo_sockaddr(arguments[0])
+        if sockaddr is not arguments[0]:
+            args, kwargs = _with_argument(args, kwargs, 0, names[0], sockaddr)
+        return (_REFUSED if refused else sockaddr), args, kwargs
+
+    if name == 'getaddrinfo':
+        numbers = range(len(arguments))[_GETADDRINFO_NUMBERS]
+        refused, args, kwargs = _read_c_ints(arguments, names, numbers, args, kwargs)
+        port = arguments[_GETADDRINFO_PORT_INDEX]
+        if refused or not (type(port) is int or port is None or _is_a(port, (str, bytes))):
+            return _REFUSED, args, kwargs
+    if not _is_a(arguments[0], _RESOLVER_HOST_TYPES[name]):
+        return _REFUSED, args, kwargs
+
+    # The resolver is handed the host as checked: it would look a str subclass up as what the object's
+    # own encode() returns, and a bytearray can change between the check and the call.
+    host = _exact(arguments[0])
+    if host is not arguments[0]:
+        args, kwargs = _with_argument(args, kwargs, 0, names[0], host)
+    return host, args, kwargs
+
+
+def _read_c_ints(
+    arguments: tuple[object, ...],
+    names: tuple[str, ...],
+    indexes: Iterable[int],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> tuple[bool, tuple[Any, ...], dict[str, Any]]:
+    """Read the arguments at indexes as the C ints a real resolver parses them into, in order.
+
+    Returns whether the real resolver refuses one (no __index__: TypeError; outside a C int:
+    OverflowError), and args and kwargs with each number read handed on as the int it gave. Reading
+    stops where the real resolver stops.
+    """
+    for index in indexes:
+        number = _index_or_none(arguments[index])
+        if number is None:
+            return True, args, kwargs
+        if number is not arguments[index]:
+            args, kwargs = _with_argument(args, kwargs, index, names[index], number)
+        if not _fits_c_int(number):
+            return True, args, kwargs
+    return False, args, kwargs
+
+
+def _read_getnameinfo_sockaddr(sockaddr: object) -> tuple[bool, object]:
+    """Return whether the real getnameinfo() refuses a sockaddr before any lookup, and the sockaddr to hand it.
+
+    The sockaddr is handed on with its host and numbers as read (see _read_resolver_call()), up to
+    the number the real resolver stops at; the sockaddr itself when its items already are what it reads.
+    """
+    # tuple's own methods, as the real resolver reads a sockaddr: see _is_malformed_ip_address.
+    if not (
+        _is_a(sockaddr, tuple)
+        and _MIN_IP_ADDRESS_LENGTH <= tuple.__len__(sockaddr) <= _MAX_IP_ADDRESS_LENGTH[socket.AF_INET6]  # type: ignore[arg-type]
+        and _is_a(tuple.__getitem__(sockaddr, 0), str)  # type: ignore[call-overload]
+    ):
+        return True, sockaddr
+    items = tuple.__getitem__(sockaddr, slice(None))  # type: ignore[call-overload]
+    exact: list[object] = [_exact(items[0])]
+    refused = False
+    for position, item in enumerate(items[1:], start=1):
+        number = _index_or_none(item)
+        if number is None:
+            refused = True
+            break
+        exact.append(number)
+        if position == 1 and not _fits_c_int(number):
+            refused = True
+            break
+    exact.extend(items[len(exact) :])
+    if not refused and len(exact) > _FLOWINFO_INDEX:
+        refused = exact[_FLOWINFO_INDEX] & _C_UINT_MASK > _MAX_FLOWINFO  # type: ignore[operator]
+    if all(new is old for new, old in zip(exact, items, strict=True)):
+        return refused, sockaddr
+    return refused, tuple(exact)
 
 
 def _resolver_host(resolver_name: str, first_arg: object) -> str:
@@ -622,7 +864,11 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
                     activation,
                     owner_name,
                     method_name,
-                    functools.partial(self._create_patched_method, find_destination),
+                    functools.partial(
+                        self._create_patched_method,
+                        find_destination,
+                        holds=(owner_name, method_name) in _HOLDING_METHODS,
+                    ),
                 )
 
     def _install(
@@ -660,6 +906,7 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
             return
 
         activation.live = False
+        activation.pending.clear()
         for (owner_name, attribute), original in activation.replaced.items():
             owner = _owner(owner_name)
             if _activation_of(vars(owner).get(attribute)) is activation:
@@ -674,6 +921,8 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
         find_destination: Callable[..., tuple[object, object]],
         activation: _Activation,
         original: Any,  # noqa: ANN401
+        *,
+        holds: bool = False,
     ) -> Callable[..., Any]:
         """Create a class method wrapper that checks the destination a call names.
 
@@ -682,6 +931,9 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
                 the method it wraps; a destination of None names nothing to check.
             activation: The activation installing the wrapper; it checks only while that is live.
             original: The method being replaced.
+            holds: True for a datagram transport's sendto() that may buffer the datagram it checked:
+                that datagram is held (see _Activation.hold()), so its socket does not check it again
+                when the event loop sends it.
 
         Returns:
             A wrapper that applies the connect() check to the destination, then delegates with the
@@ -714,9 +966,15 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
 
             checked = blocker._check_socket_connect(getattr(sock, 'family', None), address)  # noqa: SLF001
             args, kwargs = _replace_argument(args, kwargs, address, checked)
+            addresses = (address, checked)
+            buffered = len(_buffered_addresses(obj, addresses)) if holds else 0
             # The socket this call sends through is not to check this destination a second time.
-            with activation.sending(sock, (address, checked)):
-                return target(*args, **kwargs)
+            with activation.sending(sock, addresses):
+                result = target(*args, **kwargs)
+            if holds:
+                for held in _buffered_addresses(obj, addresses)[buffered:]:
+                    activation.hold(sock, held)
+            return result
 
         return patched_method
 
@@ -744,23 +1002,12 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
             if not activation.live or activation.is_resolving():
                 return original(*args, **kwargs)
 
-            try:
-                host = _RESOLVER_HOSTS[name](*args, **kwargs)
-            except TypeError:
-                # Arguments the real resolver does not take: it raises TypeError before any lookup,
-                # and the caller must see that, not a violation.
+            # A call the real resolver refuses before any lookup: it raises, and the caller must see
+            # that, not a violation (getfqdn() of such a name looks nothing up either; one with a
+            # strip() of its own looks the result up through gethostbyaddr(), which is checked).
+            host, args, kwargs = _read_resolver_call(name, args, kwargs)
+            if host is _REFUSED:
                 return original(*args, **kwargs)
-
-            # A host the real resolver refuses before any lookup: it raises, and the caller must see
-            # that, not a violation (getfqdn() of such a name looks nothing up either).
-            if _resolver_rejects(name, host):
-                return original(*args, **kwargs)
-
-            # The resolver is handed the host as checked: it would look a str subclass up as what
-            # the object's own encode() returns.
-            exact_host = _exact(host)
-            args, kwargs = _replace_argument(args, kwargs, host, exact_host)
-            host = exact_host
 
             # No port: a resolution is not a connection. The check only distinguishes localhost
             # from everything else, which is a property of the host.
@@ -833,10 +1080,13 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
         An AF_INET/AF_INET6 (host, port, ...) tuple is checked by host, a bytes host as the text it
         spells, a host of a str or bytes subclass as what it holds. An address the real socket
         rejects before it reaches the network is not checked: the call raises that error, as it
-        would without the blocker. That is an IP address it rejects with TypeError, a port outside
-        0-65535 (OverflowError), and an AF_UNIX address that is neither a str nor bytes-like
-        (TypeError). Anything else -- an AF_UNIX path, an abstract-namespace name, another family's
-        address -- used to skip the check entirely and connect unconditionally.
+        would without the blocker. That is an IP address it rejects with TypeError (a port,
+        flowinfo or scope_id that is no integer among them), a port outside a C int
+        (OverflowError), a port outside 0-65535 or an IPv6 flowinfo out of range (OverflowError)
+        with a host it resolves without a lookup (see _raises_before_network), and an AF_UNIX
+        address that is neither a str nor bytes-like (TypeError). Anything else -- an AF_UNIX path,
+        an abstract-namespace name, another family's address -- used to skip the check entirely and
+        connect unconditionally.
 
         Args:
             family: The socket's address family, or None for a socket class with no family
@@ -859,7 +1109,7 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
             if _is_malformed_ip_address(family, address):
                 return address
             address = _exact_ip_address(address)  # type: ignore[arg-type]
-            if not 0 <= tuple.__getitem__(address, 1) <= _MAX_PORT:
+            if _raises_before_network(family, address):
                 return address
         elif _AF_UNIX is not None and family == _AF_UNIX and _is_malformed_unix_address(address):
             return address
@@ -868,8 +1118,8 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
             return address
 
         is_ip_family = family is None or family in _IP_FAMILIES
-        if is_ip_family and isinstance(address, tuple) and tuple.__len__(address) >= _MIN_IP_ADDRESS_LENGTH:
-            host, port = _host_text(tuple.__getitem__(address, 0)), tuple.__getitem__(address, 1)
+        if is_ip_family and _is_a(address, tuple) and tuple.__len__(address) >= _MIN_IP_ADDRESS_LENGTH:  # type: ignore[arg-type]
+            host, port = _host_text(tuple.__getitem__(address, 0)), tuple.__getitem__(address, 1)  # type: ignore[call-overload]
             allowed = self._do_check_connection_allowed(host, port)  # type: ignore[arg-type]
         else:
             # None: a non-IP address has no port, so none is reported.
@@ -947,6 +1197,29 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
         family = getattr(sock, 'family', None)
         return self._check_socket_connect(family, address, check=not activation.is_sending(sock, address))
 
+    def _send_to_destination(
+        self, activation: _Activation, sock: socket.socket, send: Callable[..., int], args: tuple[Any, ...], index: int
+    ) -> int:
+        """Call send(*args), with args[index] as the destination the size rules allow: see _check_socket_connect.
+
+        Not checked again when a checked class method call is sending through sock to it, nor when it
+        is a datagram held (see _Activation.hold()): one a checked transport kept to send later, or
+        one an earlier send through sock to that very address could not send at once. A send that
+        raises BlockingIOError or InterruptedError sent nothing, and its caller (asyncio among them)
+        sends that datagram again, so it is held in turn; one a checked transport is making is held
+        by that transport.
+        """
+        address = args[index]
+        sending = activation.is_sending(sock, address)
+        held = not sending and activation.take_held(sock, address)
+        checked = self._check_socket_connect(getattr(sock, 'family', None), address, check=not (sending or held))
+        try:
+            return send(*args[:index], checked, *args[index + 1 :])
+        except (BlockingIOError, InterruptedError):
+            if not sending:
+                activation.hold(sock, address)
+            raise
+
     def _create_patched_socket_class(self, activation: _Activation, original_socket: type) -> type:
         """Create a socket class that intercepts connections.
 
@@ -959,6 +1232,7 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
 
         """
         destination = functools.partial(self._socket_destination, activation)
+        send_to_destination = functools.partial(self._send_to_destination, activation)
 
         class BlockingSocket(original_socket):  # type: ignore[misc]
             """Socket wrapper that enforces network blocking rules.
@@ -1033,7 +1307,7 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
                 # An address of None is not a destination: the real sendto() rejects it with a
                 # TypeError, and the caller must see that, not a violation naming no host.
                 if activation.live and len(args) in _SENDTO_ADDRESS_ARITIES and args[-1] is not None:
-                    args = (*args[:-1], destination(self, args[-1]))
+                    return send_to_destination(self, super().sendto, (data, *args), len(args))
 
                 return super().sendto(data, *args)  # type: ignore[no-any-return]
 
@@ -1063,8 +1337,7 @@ class SocketPatchingNetworkBlocker(NetworkBlockerPort):
                         and len(args) == _SENDMSG_ADDRESS_INDEX + 1
                         and args[_SENDMSG_ADDRESS_INDEX] is not None
                     ):
-                        address = destination(self, args[_SENDMSG_ADDRESS_INDEX])
-                        args = (*args[:_SENDMSG_ADDRESS_INDEX], address)
+                        return send_to_destination(self, super().sendmsg, (buffers, *args), _SENDMSG_ADDRESS_INDEX + 1)
 
                     return super().sendmsg(buffers, *args)  # type: ignore[no-any-return]
 
