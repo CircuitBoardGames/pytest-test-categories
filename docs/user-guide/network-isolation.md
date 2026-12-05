@@ -127,7 +127,8 @@ The following network entry points are intercepted:
   resolver's own `TypeError` or `AttributeError` at every size. So does a number it cannot parse:
   a `getaddrinfo()` family, type, proto or flags that is not an integer (`TypeError`) or does not fit a
   C int (`flags=2**40`; `OverflowError`), a `getaddrinfo()` port that is not an `int`, `str`, `bytes`
-  or `None` (`OSError: Int or String expected`), and a `getnameinfo()` flags, sockaddr port, flowinfo or
+  or `None` (`OSError: Int or String expected`; a `bool` port is checked by its host instead, because
+  CPython 3.14 accepts one and looks the host up), and a `getnameinfo()` flags, sockaddr port, flowinfo or
   scope_id of the wrong type, a flags or port outside a C int, or a flowinfo above 20 bits. A number with
   `__index__` is read once and handed on as the `int` it gave
 - `ssl.SSLSocket._real_connect` (which `connect()` and `connect_ex()` call) and `sendto` - a socket wrapped with

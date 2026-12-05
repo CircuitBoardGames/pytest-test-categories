@@ -2522,7 +2522,7 @@ class DescribeSocketPatchingNetworkBlockerRealErrorParity:
 
     @requires_ipv6
     @pytest.mark.parametrize('test_size', [TestSize.SMALL, TestSize.MEDIUM])
-    @pytest.mark.parametrize('host', ['::1', EXTERNAL_IPV6_HOST])
+    @pytest.mark.parametrize('host', ['::1', EXTERNAL_IPV6_HOST], ids=['loopback', 'external'])
     @pytest.mark.parametrize('flowinfo', [2**20, -1, _IndexPort(2**20)], ids=['2**20', 'negative', 'index'])
     @pytest.mark.parametrize('call_name', CALLS_WITH_DESTINATION)
     def it_raises_the_real_overflow_error_for_a_flowinfo_out_of_range(
@@ -2612,6 +2612,24 @@ class DescribeSocketPatchingNetworkBlockerRealErrorParity:
         assert exc_info.value.host == 'example.com'
         assert sock.sent == []  # type: ignore[attr-defined]
 
+    def it_checks_the_host_of_a_lookup_whose_port_is_a_bool(self) -> None:
+        """Verify getaddrinfo() with a bool port is refused at small by its host, not handed on for the real error.
+
+        CPython 3.13 refuses a bool port (OSError); 3.14 takes it and looks the host up, so handing the
+        call on unchecked let a small test resolve example.com there.
+
+        PASSES ON BASE: the base checked every getaddrinfo() host.
+        """
+        blocker = SocketPatchingNetworkBlocker()
+        blocker.activate(TestSize.SMALL, EnforcementMode.STRICT)
+        try:
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                socket.getaddrinfo('example.com', True)  # noqa: FBT003
+        finally:
+            blocker.deactivate()
+
+        assert exc_info.value.host == 'example.com'
+
     @pytest.mark.parametrize('test_size', [TestSize.SMALL, TestSize.MEDIUM])
     @pytest.mark.parametrize(
         ('call', 'error'),
@@ -2628,7 +2646,6 @@ class DescribeSocketPatchingNetworkBlockerRealErrorParity:
                 lambda: socket.getaddrinfo('example.com', 80, 0, 0, 0, -(2**31) - 1), OverflowError, id='flags_low'
             ),
             pytest.param(lambda: socket.getaddrinfo('example.com', 1.5), OSError, id='port_float'),  # type: ignore[arg-type]
-            pytest.param(lambda: socket.getaddrinfo('example.com', True), OSError, id='port_bool'),  # noqa: FBT003
             pytest.param(lambda: socket.getaddrinfo('example.com', bytearray(b'80')), OSError, id='port_bytearray'),  # type: ignore[arg-type]
             pytest.param(lambda: socket.getnameinfo(('8.8.8.8', 53), 'x'), TypeError, id='getnameinfo_flags_text'),  # type: ignore[arg-type]
             pytest.param(

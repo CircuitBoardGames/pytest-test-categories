@@ -668,7 +668,8 @@ def _read_resolver_call(
     Each number is read as the real resolver reads it, in its order, and handed on as the int its
     __index__ gave, asked once: a number need not answer the same twice. getaddrinfo() parses its
     family, type, proto and flags as C ints before it reads its host, then takes a port that is an
-    int exactly, a str, bytes or None. getnameinfo() parses its flags as a C int, then its sockaddr:
+    int, a str, bytes or None (which int subclasses it takes differs by version). getnameinfo()
+    parses its flags as a C int, then its sockaddr:
     a tuple of a str host, a C int port and an unsigned flowinfo and scope_id, and a flowinfo above
     20 bits is refused before the host is read. Every other resolver takes a host of the types
     _RESOLVER_HOST_TYPES lists. Types are read as the real resolver reads them: see _is_a().
@@ -692,7 +693,9 @@ def _read_resolver_call(
         numbers = range(len(arguments))[_GETADDRINFO_NUMBERS]
         refused, args, kwargs = _read_c_ints(arguments, names, numbers, args, kwargs)
         port = arguments[_GETADDRINFO_PORT_INDEX]
-        if refused or not (type(port) is int or port is None or _is_a(port, (str, bytes))):
+        # An int subclass is not called refused, so its host is checked: CPython 3.13 refuses a bool
+        # port, 3.14 takes it and looks the host up.
+        if refused or not (port is None or _is_a(port, (int, str, bytes))):
             return _REFUSED, args, kwargs
     if not _is_a(arguments[0], _RESOLVER_HOST_TYPES[name]):
         return _REFUSED, args, kwargs
