@@ -688,8 +688,26 @@ class _HostlessLookingAddress(tuple):
         return None if index == 0 else tuple.__getitem__(self, index)  # type: ignore[index]
 
 
+class _PortlessLookingAddress(tuple):
+    """An address whose second item reads as 'http', a port the real socket rejects. It reads the tuple itself."""
+
+    __slots__ = ()
+
+    def __getitem__(self, index: object) -> object:  # type: ignore[override]
+        return 'http' if index == 1 else tuple.__getitem__(self, index)  # type: ignore[index]
+
+
+class _TaillessLookingAddress(tuple):
+    """An address whose slices read as empty, so its flowinfo and scope look absent. It reads the tuple itself."""
+
+    __slots__ = ()
+
+    def __getitem__(self, index: object) -> object:  # type: ignore[override]
+        return () if isinstance(index, slice) else tuple.__getitem__(self, index)  # type: ignore[index]
+
+
 # Tuple subclasses that lie about what they hold, each through a different method.
-LYING_ADDRESSES = [_ShortLookingAddress, _LoopbackLookingAddress, _HostlessLookingAddress]
+LYING_ADDRESSES = [_ShortLookingAddress, _LoopbackLookingAddress, _HostlessLookingAddress, _PortlessLookingAddress]
 
 
 class _SaysLoopback(str):
@@ -1593,6 +1611,20 @@ class DescribeSocketPatchingNetworkBlockerSendDestinations:
 
         assert (exc_info.value.host, exc_info.value.port) == ('93.184.216.34', 53)
         assert sock.sent == []
+
+    def it_keeps_the_rest_of_an_address_it_rebuilds(self) -> None:
+        """Verify a rebuilt IPv6 address keeps the flowinfo and scope it holds, whatever its slices say (#51).
+
+        The rest of the tuple was the one read of a rebuilt address that no test held: taking it by
+        slicing the subclass passed every test.
+        """
+        address = _TaillessLookingAddress(('::1', _IndexPort(9), 0, 5))
+
+        with _blocker_over_recording_socket(TestSize.MEDIUM):
+            sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            sock.sendto(b'x', address)
+
+        assert sock.sent == [('sendto', (b'x', ('::1', 9, 0, 5)))]
 
 
 class _RecordingSSLMethods:
