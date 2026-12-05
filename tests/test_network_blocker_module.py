@@ -23,7 +23,10 @@ from asyncio import (
     proactor_events,
     selector_events,
 )
-from contextlib import contextmanager
+from contextlib import (
+    contextmanager,
+    suppress,
+)
 from typing import TYPE_CHECKING
 
 import pytest
@@ -3355,6 +3358,35 @@ class DescribeSocketPatchingNetworkBlockerHeldDatagramsAcrossThreads:
 
         assert escaped == []
         assert (held, held_count) == (256, 256)
+
+    def it_lets_a_held_datagram_go_outside_the_lock(self) -> None:
+        """Verify a held datagram whose finalizer waits for another thread's send is not kept waiting.
+
+        The oldest datagram was let go with the lock held, so its finalizer ran there, and the send it
+        waited for, on another thread, could not take the lock.
+        """
+        violations: list[str] = []
+        still_sending: list[bool] = []
+        address = ('127.0.0.1', 5000)
+
+        def send_refused(data: object) -> None:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            with suppress(BlockingIOError):
+                sock.sendto(data, address)  # type: ignore[call-overload]
+
+        class _SendsFromAnotherThreadWhenLetGo:
+            def __del__(self) -> None:
+                sender = threading.Thread(target=send_refused, args=(b'sent by the finalizer',))
+                sender.start()
+                sender.join(timeout=5)
+                still_sending.append(sender.is_alive())
+
+        with _warn_blocker_over(_AlwaysFullRecordingSocket, violations):
+            send_refused(_SendsFromAnotherThreadWhenLetGo())
+            for number in range(256):
+                send_refused(b'datagram %d' % number)
+
+        assert still_sending == [False]
 
 
 @pytest.mark.small

@@ -265,7 +265,8 @@ _SENDING = threading.local()
 
 # Guards every activation's held datagrams: sockets send from any thread, and past the bound each hold
 # lets the oldest go. Module level for the same reason: a lock cannot be copied or pickled either.
-# Re-entrant: letting a held object go can run its finalizer, which may send.
+# Re-entrant: the collector can run a finalizer that sends while this thread holds it. What is let go is
+# dropped after the lock is released: its finalizer is the caller's code, and may wait on another thread.
 _HELD = threading.RLock()
 
 # What a resolver wrapper hands on in place of the host when the real resolver refuses the call before
@@ -360,9 +361,8 @@ class _Activation:
         with _HELD:
             self.pending.setdefault(key, []).append(entry)
             self.held_count += 1
-            if self.held_count > _MAX_HELD_DATAGRAMS:
-                oldest = next(iter(self.pending))
-                self._forget(oldest)
+            let_go = self._forget(next(iter(self.pending))) if self.held_count > _MAX_HELD_DATAGRAMS else None
+        del let_go
 
     def take_held(self, sock: object, address: object, data: object, checked: object) -> bool:
         """Forget a datagram of data held through sock to address (the very objects); True when it is unchanged.
@@ -391,8 +391,9 @@ class _Activation:
     def release_held(self) -> None:
         """Forget every held datagram: the activation is over."""
         with _HELD:
-            self.pending = {}
+            let_go, self.pending = self.pending, {}
             self.held_count = 0
+        del let_go
 
 
 def _frozen_address(address: object) -> object:
