@@ -53,6 +53,16 @@ if TYPE_CHECKING:
 
 # Every attribute the production blocker replaces while it is active, by owner and name.
 RESOLVER_NAMES = ('getaddrinfo', 'gethostbyname', 'gethostbyname_ex', 'getnameinfo', 'gethostbyaddr', 'getfqdn')
+
+# A call of each resolver about host, with the arguments the real one takes: getnameinfo() takes it in a sockaddr.
+RESOLVER_ARGUMENTS: dict[str, Callable[[object], tuple[object, ...]]] = {
+    'getaddrinfo': lambda host: (host, 80),
+    'gethostbyname': lambda host: (host,),
+    'gethostbyname_ex': lambda host: (host,),
+    'getnameinfo': lambda host: ((host, 80), 0),
+    'gethostbyaddr': lambda host: (host,),
+    'getfqdn': lambda host: (host,),
+}
 PATCH_POINTS = (
     (socket, 'socket'),
     *((socket, name) for name in RESOLVER_NAMES),
@@ -551,6 +561,29 @@ class DescribeSocketPatchingNetworkBlockerAfterDeactivation:
         assert sock.sendto(b'x', ('93.184.216.34', 53)) == 1
         assert sock.sent == [('sendto', (b'x', ('93.184.216.34', 53)))]
 
+    @pytest.mark.parametrize(
+        ('call_name', 'call'),
+        [
+            ('connect', lambda sock, address: sock.connect(address)),
+            ('connect_ex', lambda sock, address: sock.connect_ex(address)),
+            ('sendmsg', lambda sock, address: sock.sendmsg([b'x'], [], 0, address)),
+        ],
+    )
+    def it_lets_a_socket_made_during_activation_reach_any_destination_once_its_blocker_is_deactivated(
+        self, call_name: str, call: Callable[[socket.socket, tuple[str, int]], object]
+    ) -> None:
+        """Verify each of the socket's checked methods stops checking with the activation that made the class (#51).
+
+        The sendto() test above held only sendto()'s guard: connect() checking whatever the activation's state
+        passed every network test.
+        """
+        with _blocker_over_recording_socket(TestSize.SMALL):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+        call(sock, ('93.184.216.34', 53))
+
+        assert [method for method, _ in sock.sent] == [call_name]
+
     def it_lets_a_kept_ssl_socket_method_send_once_its_blocker_is_deactivated(self) -> None:
         """Verify an SSLSocket method taken while a small test ran does not refuse sends afterwards."""
         with _blocker_over_ssl_stubs(TestSize.SMALL) as (sock, recorder):
@@ -601,6 +634,32 @@ class DescribeSocketPatchingNetworkBlockerAfterDeactivation:
 
         assert after == before
 
+    def it_wraps_what_a_released_wrapper_wrapped_when_it_was_left_installed(self) -> None:
+        """Verify activating over a wrapper a deactivated blocker left installed wraps what that wrapper wrapped (#51).
+
+        A blocker deactivated under another patch (a test's mock) leaves its wrapper under that patch, and
+        undoing the patch puts the dead wrapper back. The next activation must not build on it.
+        """
+        before = _patch_point_values()
+        socket_class = socket.socket
+        first = SocketPatchingNetworkBlocker()
+        second = SocketPatchingNetworkBlocker()
+        try:
+            first.activate(TestSize.SMALL, EnforcementMode.STRICT)
+            first_class = socket.socket
+            socket.socket = _RecordingSocket  # type: ignore[misc,assignment]
+            first.deactivate()
+            socket.socket = first_class  # type: ignore[misc]
+            second.activate(TestSize.SMALL, EnforcementMode.STRICT)
+
+            bases = socket.socket.__bases__
+        finally:
+            second.reset()
+            first.reset()
+            _put_back(before)
+
+        assert bases == (socket_class,)
+
 
 class _ShortLookingAddress(tuple):
     """An address whose len() says 1. The real socket and resolver read the tuple itself, not this override."""
@@ -609,6 +668,80 @@ class _ShortLookingAddress(tuple):
 
     def __len__(self) -> int:
         return 1
+
+
+class _LoopbackLookingAddress(tuple):
+    """An address whose first item reads as 127.0.0.1. The real socket and resolver read the tuple itself."""
+
+    __slots__ = ()
+
+    def __getitem__(self, index: object) -> object:  # type: ignore[override]
+        return '127.0.0.1' if index == 0 else tuple.__getitem__(self, index)  # type: ignore[index]
+
+
+class _HostlessLookingAddress(tuple):
+    """An address whose first item reads as None, a host the real socket rejects. It reads the tuple itself."""
+
+    __slots__ = ()
+
+    def __getitem__(self, index: object) -> object:  # type: ignore[override]
+        return None if index == 0 else tuple.__getitem__(self, index)  # type: ignore[index]
+
+
+# Tuple subclasses that lie about what they hold, each through a different method.
+LYING_ADDRESSES = [_ShortLookingAddress, _LoopbackLookingAddress, _HostlessLookingAddress]
+
+
+class _SaysLoopback(str):
+    """A host whose str() says 127.0.0.1, whatever it holds. The real socket and resolvers read what it holds."""
+
+    __slots__ = ()
+
+    def __str__(self) -> str:
+        return '127.0.0.1'
+
+
+class _SaysLocalhost(str):
+    """A host whose str() and lower() say localhost, whatever it holds."""
+
+    __slots__ = ()
+
+    def __str__(self) -> str:
+        return 'localhost'
+
+    def lower(self) -> str:
+        return 'localhost'
+
+
+class _BytesSaysLoopback(bytes):
+    """A bytes host whose bytes() says 127.0.0.1, whatever it holds. The real socket reads what it holds."""
+
+    __slots__ = ()
+
+    def __bytes__(self) -> bytes:
+        return b'127.0.0.1'
+
+
+class _EncodesElsewhere(str):
+    """A host the real socket and resolvers would look up as 93.184.216.34, whatever it holds.
+
+    They hand a str subclass to the idna codec, which asks the object's own encode() for the name.
+    """
+
+    __slots__ = ()
+
+    def encode(self, encoding: str = 'utf-8', errors: str = 'strict') -> bytes:
+        return b'93.184.216.34'
+
+
+EXTERNAL_HOST = '93.184.216.34'
+
+# Hosts holding EXTERNAL_HOST that tell anything asking them it is a local one.
+HOSTS_CLAIMING_LOCAL = {
+    'str_says_loopback': _SaysLoopback(EXTERNAL_HOST),
+    'str_says_localhost': _SaysLocalhost(EXTERNAL_HOST),
+    'bytes_says_loopback': _BytesSaysLoopback(EXTERNAL_HOST.encode()),
+}
 
 
 @contextmanager
@@ -683,11 +816,14 @@ class DescribeSocketPatchingNetworkBlockerResolvers:
         assert exc_info.value.host == '93.184.216.34'
         real_getnameinfo.assert_not_called()
 
-    def it_reads_a_getnameinfo_sockaddr_with_tuples_own_methods__control(self, mocker: MockerFixture) -> None:
+    @pytest.mark.parametrize('address_class', LYING_ADDRESSES)
+    def it_reads_a_getnameinfo_sockaddr_with_tuples_own_methods(
+        self, mocker: MockerFixture, address_class: type[tuple[object, ...]]
+    ) -> None:
         """Verify a tuple subclass that lies about its length is checked as the sockaddr getnameinfo() reads.
 
-        PASSES ON BASE: the base never asked a sockaddr its length. The first version of this change did,
-        took the subclass for an argument the resolver rejects and passed the call on unchecked.
+        _ShortLookingAddress PASSES ON BASE: the base never asked a sockaddr its length. Reading the
+        items by indexing passed every test until the subclasses lying about them were added (#51).
         """
         real_getnameinfo = mocker.MagicMock()
 
@@ -695,7 +831,7 @@ class DescribeSocketPatchingNetworkBlockerResolvers:
             _blocker_over_stub('getnameinfo', real_getnameinfo, TestSize.MEDIUM),
             pytest.raises(NetworkAccessViolationError) as exc_info,
         ):
-            socket.getnameinfo(_ShortLookingAddress(('93.184.216.34', 80)), 0)
+            socket.getnameinfo(address_class(('93.184.216.34', 80)), 0)
 
         assert exc_info.value.host == '93.184.216.34'
         real_getnameinfo.assert_not_called()
@@ -729,11 +865,12 @@ class DescribeSocketPatchingNetworkBlockerResolvers:
     def it_allows_a_bytes_localhost_for_medium_tests(self, mocker: MockerFixture, resolver_name: str) -> None:
         """Verify a bytes host is decoded before the localhost check, not stringified to "b'...'"."""
         real_resolver = mocker.MagicMock()
+        args = RESOLVER_ARGUMENTS[resolver_name](b'localhost')
 
         with _blocker_over_stub(resolver_name, real_resolver, TestSize.MEDIUM):
-            getattr(socket, resolver_name)(b'localhost')
+            getattr(socket, resolver_name)(*args)
 
-        real_resolver.assert_called_once_with(b'localhost')
+        real_resolver.assert_called_once_with(*args)
 
     @pytest.mark.parametrize(
         ('resolver_name', 'first_arg'),
@@ -815,6 +952,20 @@ class DescribeSocketPatchingNetworkBlockerResolvers:
             pytest.param(lambda: socket.getnameinfo(None, 0), TypeError, id='getnameinfo_none'),
             pytest.param(lambda: socket.getnameinfo((b'127.0.0.1', 80), 0), TypeError, id='getnameinfo_bytes_host'),
             pytest.param(lambda: socket.getnameinfo(('127.0.0.1',), 0), TypeError, id='getnameinfo_short_sockaddr'),
+            pytest.param(lambda: socket.getnameinfo(('8.8.8.8', 53)), TypeError, id='getnameinfo_no_flags'),
+            pytest.param(lambda: socket.getnameinfo(('8.8.8.8', 53), 0, 0), TypeError, id='getnameinfo_extra_argument'),
+            pytest.param(lambda: socket.gethostbyname('example.com', 'x'), TypeError, id='gethostbyname_two_arguments'),
+            pytest.param(lambda: socket.gethostbyname(hostname='example.com'), TypeError, id='gethostbyname_keyword'),
+            pytest.param(
+                lambda: socket.gethostbyname_ex('example.com', 0), TypeError, id='gethostbyname_ex_two_arguments'
+            ),
+            pytest.param(lambda: socket.gethostbyaddr('8.8.8.8', 0), TypeError, id='gethostbyaddr_two_arguments'),
+            pytest.param(lambda: socket.getaddrinfo('example.com'), TypeError, id='getaddrinfo_no_port'),
+            pytest.param(lambda: socket.getaddrinfo('example.com', 80, bogus=1), TypeError, id='getaddrinfo_keyword'),
+            pytest.param(
+                lambda: socket.getaddrinfo('example.com', 80, 0, 0, 0, 0, 0), TypeError, id='getaddrinfo_seven'
+            ),
+            pytest.param(lambda: socket.getfqdn('example.com', 0), TypeError, id='getfqdn_two_arguments'),
         ],
     )
     def it_raises_the_real_resolvers_error_for_an_argument_it_rejects(
@@ -823,7 +974,8 @@ class DescribeSocketPatchingNetworkBlockerResolvers:
         """Verify an argument the real resolver rejects before any lookup gets its error, not a violation.
 
         The real resolvers are called: each raises on the argument's type, so nothing is looked up.
-        gethostbyaddr() with no argument PASSES ON BASE: a call naming no host was passed on before.
+        gethostbyaddr() with no argument and gethostbyname(hostname=...) PASS ON BASE: a call naming no
+        host it read was passed on before. The other argument-count cases were violations there (#51).
         """
         blocker = SocketPatchingNetworkBlocker()
         blocker.activate(test_size, EnforcementMode.STRICT)
@@ -1125,6 +1277,15 @@ class DescribeLocalhostAllowlistBypass:
         """Verify packed bytes, integers and None are refused, though ipaddress would parse the first two."""
         assert is_localhost(host) is False
 
+    @pytest.mark.parametrize('host', [_SaysLoopback(EXTERNAL_HOST), _SaysLocalhost(EXTERNAL_HOST)])
+    def it_reads_a_str_subclass_as_the_string_it_holds(self, host: str) -> None:
+        """Verify a str subclass is judged by what it holds, not by its str() or lower() (#51)."""
+        fake = FakeNetworkBlocker()
+        fake.activate(TestSize.MEDIUM, EnforcementMode.STRICT)
+
+        assert is_localhost(host) is False
+        assert fake.check_connection_allowed(host, 443) is False
+
     @pytest.mark.parametrize('host', [' 127.0.0.1', '[::1]', '::ffff:8.8.8.8', 'localhost.attacker.com'])
     def it_still_refuses_hosts_the_prefix_match_refused__control(self, host: str) -> None:
         """Verify padded, bracketed, non-loopback-mapped and localhost-prefixed hosts stay refused.
@@ -1196,7 +1357,7 @@ class DescribeLocalhostAllowlistBypass:
 
         try:
             with pytest.raises(NetworkAccessViolationError):
-                getattr(socket, resolver_name)('127.secret-token.attacker.com', 0)
+                getattr(socket, resolver_name)(*RESOLVER_ARGUMENTS[resolver_name]('127.secret-token.attacker.com'))
         finally:
             blocker.deactivate()
             setattr(socket, resolver_name, resolver)
@@ -1213,6 +1374,10 @@ class _RecordingSocket:
 
     def connect(self, address: object) -> None:
         self.sent.append(('connect', (address,)))
+
+    def connect_ex(self, address: object) -> int:
+        self.sent.append(('connect_ex', (address,)))
+        return 0
 
     def sendto(self, data: bytes, *args: object) -> int:
         self.sent.append(('sendto', (data, *args)))
@@ -1396,19 +1561,37 @@ class DescribeSocketPatchingNetworkBlockerSendDestinations:
         assert sock.sent == []
 
     @pytest.mark.parametrize('call_name', CALLS_WITH_DESTINATION)
-    def it_reads_an_address_with_tuples_own_methods(self, call_name: str) -> None:
+    @pytest.mark.parametrize('address_class', LYING_ADDRESSES)
+    def it_reads_an_address_with_tuples_own_methods(
+        self, call_name: str, address_class: type[tuple[object, ...]]
+    ) -> None:
         """Verify a tuple subclass that lies about its length is checked as the address the real socket reads.
 
         The real socket reads an address with tuple's own methods, whatever a subclass overrides. Asking
         the subclass instead refused the call under a made-up host ("AF_INET:(...)"), and, once malformed
-        addresses were left to the real socket, let it through unchecked.
+        addresses were left to the real socket, let it through unchecked. Medium, so that an address
+        whose items claim a loopback host is refused only for the host it holds (#51).
         """
-        with _blocker_over_recording_socket(TestSize.SMALL):
+        with _blocker_over_recording_socket(TestSize.MEDIUM):
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             with pytest.raises(NetworkAccessViolationError) as exc_info:
-                CALLS_WITH_DESTINATION[call_name](sock, _ShortLookingAddress(('93.184.216.34', 53)))
+                CALLS_WITH_DESTINATION[call_name](sock, address_class(('93.184.216.34', 53)))
 
         assert exc_info.value.host == '93.184.216.34'
+        assert sock.sent == []
+
+    @pytest.mark.parametrize('call_name', CALLS_WITH_DESTINATION)
+    @pytest.mark.parametrize('address_class', LYING_ADDRESSES)
+    def it_reads_an_address_it_rebuilds_with_tuples_own_methods(
+        self, call_name: str, address_class: type[tuple[object, ...]]
+    ) -> None:
+        """Verify an address rebuilt to hand on (its port read through __index__) keeps the host it holds (#51)."""
+        with _blocker_over_recording_socket(TestSize.MEDIUM):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                CALLS_WITH_DESTINATION[call_name](sock, address_class(('93.184.216.34', _IndexPort(53))))
+
+        assert (exc_info.value.host, exc_info.value.port) == ('93.184.216.34', 53)
         assert sock.sent == []
 
 
@@ -1593,6 +1776,288 @@ class DescribeSocketPatchingNetworkBlockerSSLSockets:
         assert {key: vars(owner)[name] for key, (owner, name) in owners.items()} == originals
 
 
+def _host_types_handed_on(calls: list[tuple[object, ...]]) -> list[type]:
+    """Return the type of the host in every address tuple among the arguments a stand-in recorded."""
+    return [type(tuple.__getitem__(arg, 0)) for call in calls for arg in call if isinstance(arg, tuple) and arg]
+
+
+@pytest.mark.small
+class DescribeSocketPatchingNetworkBlockerHostSubclasses:
+    """A host of a str, bytes or bytearray subclass is checked, and handed on, as the value it holds (#51).
+
+    The checks asked the host itself (str(), lower(), bytes()), so a subclass holding an external
+    address could say it was a local one. And the real socket and resolvers look a str subclass up
+    as what its own encode() returns, so even a host checked by what it holds could go elsewhere.
+    """
+
+    @pytest.mark.parametrize('call_name', CALLS_WITH_DESTINATION)
+    @pytest.mark.parametrize('host', HOSTS_CLAIMING_LOCAL.values(), ids=HOSTS_CLAIMING_LOCAL)
+    def it_refuses_a_host_that_claims_to_be_local_for_medium_tests(self, call_name: str, host: object) -> None:
+        """Verify an external host is refused at medium whatever its str() or bytes() say."""
+        with _blocker_over_recording_socket(TestSize.MEDIUM):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                CALLS_WITH_DESTINATION[call_name](sock, (host, 53))
+
+        assert (exc_info.value.host, type(exc_info.value.host)) == (EXTERNAL_HOST, str)
+        assert sock.sent == []
+
+    @pytest.mark.parametrize('call_name', CALLS_WITH_DESTINATION)
+    def it_hands_the_real_socket_the_host_it_checked(self, call_name: str) -> None:
+        """Verify the real method gets a plain str holding the loopback host that was checked, not the subclass."""
+        with _blocker_over_recording_socket(TestSize.MEDIUM):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            CALLS_WITH_DESTINATION[call_name](sock, (_EncodesElsewhere('127.0.0.1'), 53))
+
+        assert _host_types_handed_on([args for _, args in sock.sent]) == [str]
+        assert [method for method, _ in sock.sent] == [call_name.removesuffix('_with_flags')]
+
+    @pytest.mark.parametrize('call_name', SSL_CALLS_WITH_DESTINATION)
+    def it_hands_the_real_ssl_method_the_host_it_checked(self, call_name: str) -> None:
+        """Verify an SSLSocket method gets a plain str holding the loopback host that was checked."""
+        with _blocker_over_ssl_stubs(TestSize.MEDIUM) as (sock, recorder):
+            SSL_CALLS_WITH_DESTINATION[call_name](sock, (_EncodesElsewhere('127.0.0.1'), 443))
+
+        assert _host_types_handed_on([(*args, *kwargs.values()) for _, args, kwargs in recorder.calls]) == [str]
+
+    @pytest.mark.parametrize(
+        ('resolver_name', 'host'),
+        [
+            pytest.param(name, host, id=f'{name}-{host_id}')
+            for name in RESOLVER_NAMES
+            for host_id, host in HOSTS_CLAIMING_LOCAL.items()
+            # getfqdn() read its name with strip(), which a subclass does not override here, and getnameinfo()
+            # refuses a bytes host before any lookup.
+            if name != 'getfqdn' and not (name == 'getnameinfo' and isinstance(host, bytes))
+        ],
+    )
+    def it_refuses_a_lookup_of_a_host_that_claims_to_be_local_for_medium_tests(
+        self, mocker: MockerFixture, resolver_name: str, host: object
+    ) -> None:
+        """Verify a lookup of an external host is refused at medium whatever its str() or bytes() say."""
+        real_resolver = mocker.MagicMock()
+
+        with (
+            _blocker_over_stub(resolver_name, real_resolver, TestSize.MEDIUM),
+            pytest.raises(NetworkAccessViolationError) as exc_info,
+        ):
+            getattr(socket, resolver_name)(*RESOLVER_ARGUMENTS[resolver_name](host))
+
+        assert (exc_info.value.host, type(exc_info.value.host)) == (EXTERNAL_HOST, str)
+        real_resolver.assert_not_called()
+
+    @pytest.mark.parametrize('resolver_name', [name for name in RESOLVER_NAMES if name != 'getnameinfo'])
+    def it_hands_the_real_resolver_the_host_it_checked(self, mocker: MockerFixture, resolver_name: str) -> None:
+        """Verify a resolver gets a plain str holding the loopback host that was checked, not the subclass.
+
+        getnameinfo() reads a sockaddr's host as the str it holds, so it is not in this list.
+        """
+        real_resolver = mocker.MagicMock(return_value=('localhost', [], ['127.0.0.1']))
+
+        with _blocker_over_stub(resolver_name, real_resolver, TestSize.MEDIUM):
+            getattr(socket, resolver_name)(*RESOLVER_ARGUMENTS[resolver_name](_EncodesElsewhere('127.0.0.1')))
+
+        assert [type(arg) for arg in real_resolver.call_args.args[:1]] == [str]
+
+
+# The datagram transports whose sendto() the blocker patches, each standing in for its own loop's.
+DATAGRAM_TRANSPORT_CLASSES = {
+    'selector': selector_events._SelectorDatagramTransport,
+    'proactor': proactor_events._ProactorDatagramTransport,
+}
+
+
+class _StubDatagramTransport:
+    """Stands in for a datagram transport: its socket, the remote address asyncio remembers, and its peer."""
+
+    def __init__(self, sock: object, address: object = None, peername: object = None) -> None:
+        self._sock = sock
+        self._address = address
+        self._peername = peername
+
+    def get_extra_info(self, name: str, default: object = None) -> object:
+        return self._peername if name == 'peername' else default
+
+
+def _sendto_like_asyncio(transport: _StubDatagramTransport, data: bytes, addr: object = None) -> int:
+    """Stand in for a datagram transport's sendto() as both of asyncio's run it on an unconnected socket.
+
+    It refuses another address on an endpoint with a remote one, then sends on its socket to the remote one or addr.
+    """
+    if transport._address and addr not in (None, transport._address):
+        message = f'Invalid address: must be None or {transport._address}'
+        raise ValueError(message)
+    return transport._sock.sendto(data, transport._address or addr)  # type: ignore[attr-defined,no-any-return]
+
+
+@contextmanager
+def _blocker_over_datagram_transport(
+    transport_class: type,
+    test_size: TestSize,
+    enforcement_mode: EnforcementMode = EnforcementMode.STRICT,
+    *,
+    sendto: Callable[..., int] = _sendto_like_asyncio,
+) -> Iterator[SocketPatchingNetworkBlocker]:
+    """Activate a production blocker over a stand-in transport sendto() and _RecordingSocket, undoing all on return.
+
+    Restored by hand, in the test body, for the reason _blocker_over_stub gives.
+    """
+    real_sendto = vars(transport_class)['sendto']
+    socket_class = socket.socket
+    transport_class.sendto = sendto  # type: ignore[attr-defined]
+    socket.socket = _RecordingSocket  # type: ignore[misc,assignment]
+    try:
+        blocker = SocketPatchingNetworkBlocker()
+        blocker.activate(test_size, enforcement_mode)
+        try:
+            yield blocker
+        finally:
+            blocker.deactivate()
+    finally:
+        socket.socket = socket_class  # type: ignore[misc]
+        transport_class.sendto = real_sendto  # type: ignore[attr-defined]
+
+
+@pytest.mark.small
+@pytest.mark.parametrize('transport_class', DATAGRAM_TRANSPORT_CLASSES.values(), ids=DATAGRAM_TRANSPORT_CLASSES)
+class DescribeSocketPatchingNetworkBlockerDatagramTransports:
+    """Both of asyncio's datagram transports check what their sendto() sends to, as asyncio decides it (#51).
+
+    The proactor transport (Windows) had no test at all, and neither had a WARN-mode send.
+    """
+
+    def it_refuses_a_destination_the_size_forbids(self, transport_class: type) -> None:
+        """Verify sendto(data, addr) to an external host is refused at medium before the transport sends.
+
+        PASSES ON BASE: the check was there; this holds it for the proactor transport too.
+        """
+        with _blocker_over_datagram_transport(transport_class, TestSize.MEDIUM):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                transport_class.sendto(_StubDatagramTransport(sock), b'x', (EXTERNAL_HOST, 53))
+
+        assert (exc_info.value.host, exc_info.value.port) == (EXTERNAL_HOST, 53)
+        assert sock.sent == []
+
+    def it_refuses_a_remote_address_asyncio_did_not_connect(self, transport_class: type) -> None:
+        """Verify sendto(data) on an unconnected endpoint with an external remote address is refused at medium.
+
+        PASSES ON BASE: the check was there; this holds it for the proactor transport too.
+        """
+        with _blocker_over_datagram_transport(transport_class, TestSize.MEDIUM):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                transport_class.sendto(_StubDatagramTransport(sock, (EXTERNAL_HOST, 53)), b'x')
+
+        assert (exc_info.value.host, exc_info.value.port) == (EXTERNAL_HOST, 53)
+        assert sock.sent == []
+
+    def it_leaves_another_address_on_an_endpoint_with_a_remote_one_to_asyncio(self, transport_class: type) -> None:
+        """Verify sendto(data, other) on an endpoint with an external remote address gets asyncio's ValueError.
+
+        asyncio refuses an address other than the remote one, and sends nothing, so nothing was attempted.
+        """
+        with _blocker_over_datagram_transport(transport_class, TestSize.SMALL):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            with pytest.raises(ValueError, match='Invalid address') as exc_info:
+                transport_class.sendto(_StubDatagramTransport(sock, (EXTERNAL_HOST, 53)), b'x', ('127.0.0.1', 53))
+
+        assert not isinstance(exc_info.value, NetworkAccessViolationError)
+        assert sock.sent == []
+
+    @pytest.mark.parametrize(
+        ('remote', 'addr'),
+        [(None, ('127.0.0.1', 53)), (('127.0.0.1', 53), None)],
+        ids=['address_given', 'remote_address'],
+    )
+    def it_records_a_warn_mode_send_once(self, transport_class: type, remote: object, addr: object) -> None:
+        """Verify a WARN-mode send through a transport is one violation, not one from it and one from its socket."""
+        violations: list[str] = []
+
+        with _blocker_over_datagram_transport(transport_class, TestSize.SMALL, EnforcementMode.WARN) as blocker:
+            blocker.violation_callback = lambda _kind, _nodeid, details, **_flags: violations.append(details)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            transport_class.sendto(_StubDatagramTransport(sock, remote), b'x', addr)
+
+        assert violations == ['Attempted network connection to 127.0.0.1:53']
+        assert sock.sent == [('sendto', (b'x', ('127.0.0.1', 53)))]
+
+    def it_still_checks_another_send_made_inside_the_transports(self, transport_class: type) -> None:
+        """Verify the send a transport checked lets no other send made while it runs through unchecked.
+
+        A protocol's error_received() runs inside asyncio's sendto(), so code there can send elsewhere.
+        PASSES ON BASE: every send was checked there, the one the transport checked too.
+        """
+
+        def sendto_then_send_elsewhere(transport: _StubDatagramTransport, data: bytes, addr: object = None) -> int:
+            sent = _sendto_like_asyncio(transport, data, addr)
+            transport._sock.sendto(data, (EXTERNAL_HOST, 53))  # type: ignore[attr-defined]
+            return sent
+
+        with _blocker_over_datagram_transport(transport_class, TestSize.MEDIUM, sendto=sendto_then_send_elsewhere):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                transport_class.sendto(_StubDatagramTransport(sock), b'x', ('127.0.0.1', 53))
+
+        assert (exc_info.value.host, exc_info.value.port) == (EXTERNAL_HOST, 53)
+        assert sock.sent == [('sendto', (b'x', ('127.0.0.1', 53)))]
+
+    def it_still_checks_another_socket_sending_to_the_same_address_inside_the_transports(
+        self, transport_class: type
+    ) -> None:
+        """Verify only the transport's own socket skips the check the transport made: another socket's send counts.
+
+        Three were recorded on the base: the transport's own socket counted its send a second time.
+        """
+        violations: list[str] = []
+        address = ('127.0.0.1', 53)
+
+        def sendto_and_send_on_another_socket(
+            transport: _StubDatagramTransport, data: bytes, addr: object = None
+        ) -> int:
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(data, addr)
+            return _sendto_like_asyncio(transport, data, addr)
+
+        with _blocker_over_datagram_transport(
+            transport_class, TestSize.SMALL, EnforcementMode.WARN, sendto=sendto_and_send_on_another_socket
+        ) as blocker:
+            blocker.violation_callback = lambda _kind, _nodeid, details, **_flags: violations.append(details)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            transport_class.sendto(_StubDatagramTransport(sock), b'x', address)
+
+        assert violations == ['Attempted network connection to 127.0.0.1:53'] * 2
+
+    def it_hands_the_socket_the_host_it_checked(self, transport_class: type) -> None:
+        """Verify the transport's socket gets a plain str holding the loopback host that was checked."""
+        with _blocker_over_datagram_transport(transport_class, TestSize.MEDIUM):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            transport_class.sendto(_StubDatagramTransport(sock), b'x', (_EncodesElsewhere('127.0.0.1'), 53))
+
+        assert _host_types_handed_on([args for _, args in sock.sent]) == [str]
+
+
+class _IndexPort:
+    """A port that is no int but has __index__, as a numpy integer is."""
+
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+    def __index__(self) -> int:
+        return self.value
+
+
+class _ChangingPort:
+    """A port whose __index__ gives each of answers in turn, recording what it gave."""
+
+    def __init__(self, answers: list[int]) -> None:
+        self._answers = list(answers)
+        self.answers: list[int] = []
+
+    def __index__(self) -> int:
+        self.answers.append(self._answers.pop(0))
+        return self.answers[-1]
+
+
 # Calls the real socket answers with TypeError before it reaches the network: a malformed
 # address, a missing one, or arguments the method does not take.
 MALFORMED_CALLS = {
@@ -1664,6 +2129,103 @@ class DescribeSocketPatchingNetworkBlockerTypeErrors:
             blocker.deactivate()
 
         assert not isinstance(exc_info.value, NetworkAccessViolationError)
+
+    @requires_af_unix
+    @pytest.mark.parametrize('test_size', [TestSize.SMALL, TestSize.MEDIUM])
+    @pytest.mark.parametrize(
+        ('call_name', 'address'),
+        [
+            pytest.param(call_name, address, id=f'{call_name}-{type(address).__name__}')
+            for call_name in CALLS_WITH_DESTINATION
+            for address in (123, None, 5.0, ['unix.sock'])
+            # sendmsg() with a None address names no destination: it sends to the connected peer.
+            if not (call_name == 'sendmsg' and address is None)
+        ],
+    )
+    def it_raises_the_real_type_error_for_a_unix_address_that_is_no_path(
+        self, test_size: TestSize, call_name: str, address: object
+    ) -> None:
+        """Verify an AF_UNIX address that is neither a str nor bytes-like gets the real TypeError (#51).
+
+        It was a violation for 'AF_UNIX:123' (the outer blocker this small test runs under refused it at
+        medium too). sendto() with None PASSES ON BASE: a None address was passed on before.
+        """
+        blocker = SocketPatchingNetworkBlocker()
+        blocker.activate(test_size, EnforcementMode.STRICT)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            with pytest.raises(TypeError, match='bytes-like object is required') as exc_info:
+                CALLS_WITH_DESTINATION[call_name](sock, address)
+        finally:
+            sock.close()
+            blocker.deactivate()
+
+        assert not isinstance(exc_info.value, NetworkAccessViolationError)
+
+    @requires_af_unix
+    def it_names_a_bytes_like_unix_path_as_the_path(self) -> None:
+        """Verify a unix path given as a memoryview, which the real socket accepts, is refused at small as that path."""
+        with _blocker_over_recording_socket(TestSize.SMALL):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                sock.connect(memoryview(b'/var/run/docker.sock'))
+
+        assert exc_info.value.host == 'unix:/var/run/docker.sock'
+        assert sock.sent == []
+
+    @pytest.mark.parametrize('test_size', [TestSize.SMALL, TestSize.MEDIUM])
+    @pytest.mark.parametrize('host', ['93.184.216.34', '127.0.0.1'])
+    @pytest.mark.parametrize('port', [70000, -1, 2**40, _IndexPort(70000)], ids=['70000', 'negative', 'huge', 'index'])
+    @pytest.mark.parametrize('call_name', CALLS_WITH_DESTINATION)
+    def it_raises_the_real_overflow_error_for_a_port_out_of_range(
+        self, test_size: TestSize, host: str, port: object, call_name: str
+    ) -> None:
+        """Verify a port outside 0-65535 gets the real OverflowError, not a violation (#51).
+
+        The real socket refuses the port before it reaches the network. The blocker reported the host
+        instead (127.0.0.1 too at medium, under the outer blocker this small test runs under).
+        """
+        blocker = SocketPatchingNetworkBlocker()
+        blocker.activate(test_size, EnforcementMode.STRICT)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            with pytest.raises(OverflowError, match='port must be 0-65535') as exc_info:
+                CALLS_WITH_DESTINATION[call_name](sock, (host, port))
+        finally:
+            sock.close()
+            blocker.deactivate()
+
+        assert not isinstance(exc_info.value, NetworkAccessViolationError)
+
+    @pytest.mark.parametrize('test_size', [TestSize.SMALL, TestSize.MEDIUM])
+    def it_reads_a_port_once(self, test_size: TestSize) -> None:
+        """Verify a port's __index__ is asked once, so the port checked is the port the real socket gets (#51).
+
+        This one says 70000, which the real socket refuses, then 9. A datagram socket, whose connect() sends nothing.
+        """
+        port = _ChangingPort([70000, 9])
+        blocker = SocketPatchingNetworkBlocker()
+        blocker.activate(test_size, EnforcementMode.STRICT)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            with pytest.raises(OverflowError):
+                sock.connect((EXTERNAL_HOST, port))
+        finally:
+            sock.close()
+            blocker.deactivate()
+
+        assert port.answers == [70000]
+
+    def it_checks_a_port_with_index_as_the_int_it_gives(self) -> None:
+        """Verify an in-range port with __index__ (a numpy integer, say) is reported and handed on as that int."""
+        with _blocker_over_recording_socket(TestSize.MEDIUM):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            with pytest.raises(NetworkAccessViolationError) as exc_info:
+                sock.connect((EXTERNAL_HOST, _IndexPort(53)))
+            sock.connect(('127.0.0.1', _IndexPort(53)))
+
+        assert (exc_info.value.host, exc_info.value.port, type(exc_info.value.port)) == (EXTERNAL_HOST, 53, int)
+        assert sock.sent == [('connect', (('127.0.0.1', 53),))]
 
 
 @pytest.mark.small

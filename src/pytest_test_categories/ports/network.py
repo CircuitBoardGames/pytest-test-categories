@@ -63,7 +63,9 @@ def is_localhost(host: object) -> bool:
     The host is not resolved here either, because the lookup itself is network egress. The
     string is not stripped or unbracketed, so what is checked is exactly what the resolver gets;
     anything unusual is refused (fail closed). Non-strings are refused because ``ipaddress``
-    accepts packed bytes and integers that a resolver would treat quite differently.
+    accepts packed bytes and integers that a resolver would treat quite differently. A str subclass
+    is read as the string it holds, as the resolver reads it: its own ``__str__`` or ``lower()``
+    could say ``localhost`` for any host.
 
     Args:
         host: The hostname or IP address to check.
@@ -75,6 +77,8 @@ def is_localhost(host: object) -> bool:
     if not isinstance(host, str):
         return False
 
+    # Exactly a str: ipaddress parses str(host), and a subclass's own __str__ could say anything.
+    host = str.__str__(host)
     if host.lower() == 'localhost':
         return True
 

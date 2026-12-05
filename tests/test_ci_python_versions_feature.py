@@ -2,7 +2,9 @@
 
 The external-systems detector (adapters/external_systems.py) reads CPython bytecode, whose
 opcodes differ between releases, so passing on the runner's one python3 says nothing about
-the others (#37).
+the others (#37). The network blocker patches private standard-library names (asyncio's
+datagram transport classes, ssl.SSLSocket._real_connect) that may change between releases too,
+so its tests run on every version as well (#51).
 """
 
 from __future__ import annotations
@@ -17,6 +19,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / '.forgejo' / 'workflows' / 'test.yml'
 BYTECODE_TESTS = ('tests/test_external_systems_module.py', 'tests/test_external_systems_feature.py')
+# The network blocker patches private names that differ between releases: asyncio's datagram
+# transport classes and ssl.SSLSocket._real_connect (#51).
+PRIVATE_NAME_TESTS = ('tests/test_network_blocker_module.py', 'tests/integration/it_network_blocker_integration.py')
 
 
 def _supported_versions() -> set[str]:
@@ -50,6 +55,7 @@ class DescribeCiPythonVersions:
             script = '\n'.join(jobs[version])
             assert '--python ${{ matrix.python }}' in script
             assert all(test_file in script for test_file in BYTECODE_TESTS)
+            assert all(test_file in script for test_file in PRIVATE_NAME_TESTS)
             assert 'assert v == "${{ matrix.python }}"' in script  # the job checks which interpreter it was given
             assert '||' not in script
         for job in yaml.safe_load(WORKFLOW.read_text())['jobs'].values():

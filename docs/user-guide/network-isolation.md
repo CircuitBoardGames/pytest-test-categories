@@ -107,7 +107,9 @@ The following network entry points are intercepted:
   raises, logs a fatal write error and closes itself, so the destination is checked in the
   transport's `sendto()` before that, and the violation is raised in the code that sent. A
   transport made with `remote_addr` sends to the address `connect()` already checked; with
-  `allow_broadcast=True` asyncio does not connect the socket, so that address is checked at each `sendto()`
+  `allow_broadcast=True` asyncio does not connect the socket, so that address is checked at each `sendto()`.
+  `sendto(data, other)` on such an endpoint gets asyncio's own `ValueError: Invalid address` (it sends
+  nothing), and a send in WARN mode is recorded once, not once by the transport and again by its socket
 - `socket.getaddrinfo`, `gethostbyname`, `gethostbyname_ex`, `getnameinfo`, `gethostbyaddr`, `getfqdn` -
   name resolution. Small tests may call none of them; medium tests may resolve `localhost` or a
   loopback address only. `getfqdn()` with no name (or `''`, `'0.0.0.0'`, `'::'`) names the local
@@ -117,7 +119,9 @@ The following network entry points are intercepted:
   with no port: `Attempted name lookup of 127.0.0.1 (socket.getfqdn())`, which is what a small
   test building `HTTPServer(('127.0.0.1', 0), handler)` gets. An argument the real resolver
   refuses before it looks anything up (`getfqdn(None)`, `gethostbyname(123)`, a bytearray
-  host for `getaddrinfo()`) gets the resolver's own `TypeError` or `AttributeError` at every size
+  host for `getaddrinfo()`), or arguments that do not fit its parameters (`getaddrinfo('example.com')`
+  with no port, `getnameinfo(sockaddr)` with no flags, `gethostbyname('example.com', 'x')`), gets the
+  resolver's own `TypeError` or `AttributeError` at every size
 - `ssl.SSLSocket._real_connect` (which `connect()` and `connect_ex()` call) and `sendto` - a socket wrapped with
   `SSLContext.wrap_socket()` and then connected. `SSLSocket` subclasses the socket class bound when
   `ssl` was imported, not the patched one, so these are patched on `SSLSocket` itself. `sendto()` is
@@ -145,11 +149,21 @@ address has no port, so none is shown, and the suggested fixes name the size tha
 A bytes host is checked as the text it spells, as the real socket resolves it: a medium test may
 connect to `(b'127.0.0.1', port)`, and `(b'93.184.216.34', 443)` is reported as `93.184.216.34:443`.
 
+A host of a `str` or `bytes` subclass is checked as the value it holds, never as what its own
+`__str__`, `lower()` or `__bytes__` say, and the real call is handed that value as a plain `str`:
+the real socket and resolvers look a `str` subclass up as what its own `encode()` returns, so a
+host checked as `127.0.0.1` could otherwise be looked up as anything. This applies to the socket
+methods, `SSLSocket`, the datagram transports and every resolver. A port with `__index__` (a
+numpy integer, say) is read once, and handed on as the `int` it gave.
+
 A call the real socket rejects with `TypeError` before it reaches the network is passed to it
 unchecked, so the caller gets that `TypeError` at every size, not a violation: an IP address that is
 not a tuple, has the wrong length, or has a host that is not `str`/`bytes`/`bytearray` or a port
-that is not an integer (`sendto(data, 0)`, `connect(('127.0.0.1',))`), an address passed by
-keyword to a plain socket, and missing or extra arguments.
+that is not an integer (`sendto(data, 0)`, `connect(('127.0.0.1',))`), an `AF_UNIX` address that is
+neither a `str` nor bytes-like (`connect(123)`, `connect(None)`), an address passed by keyword to a
+plain socket, and missing or extra arguments. A port outside 0-65535 (`connect(('127.0.0.1', 70000))`)
+gets the real `OverflowError` the same way. An `AF_UNIX` path given as any bytes-like object (a
+`memoryview`, say) is reported as the path it holds.
 
 ### Wrapper Lifetime
 
@@ -173,6 +187,25 @@ before the first one activated.
 - Datagram transports of event loops other than asyncio's own (uvloop, for example): only
   asyncio's selector and proactor transports are patched. Another loop's transport still sends
   through a checked socket, so nothing is sent, but it may swallow the violation as asyncio's did.
+  uvloop is not run by any test.
+
+### Known Limits
+
+- Tested platforms: the blocker patches private standard-library names
+  (`asyncio.selector_events._SelectorDatagramTransport`, `asyncio.proactor_events._ProactorDatagramTransport`,
+  `ssl.SSLSocket._real_connect`). CI runs the network blocker's tests on CPython 3.11, 3.12, 3.13 and
+  3.14 on Linux. The proactor transport is tested over a stand-in for its `sendto()` only: no test runs a
+  real proactor event loop, which is Windows-only.
+- A WARN-mode datagram an asyncio transport could not send at once (its socket's buffer was full) is
+  sent later from the event loop, where its socket's own check records it a second time.
+- The remote address an asyncio datagram endpoint was made with is handed to the socket as given. When
+  that socket was made before the blocker activated (`create_datagram_endpoint(sock=...)`), a host of a
+  `str` subclass in it is checked as what it holds but looked up as what its `encode()` returns.
+- Real-error parity covers the errors above only. An address of another family (`AF_PACKET`,
+  `AF_NETLINK`, ...) that the real socket would reject, an `AF_UNIX` path too long for the platform
+  (`OSError`), an IPv6 `flowinfo` out of range (`OverflowError`), and resolver arguments of the
+  wrong type other than the host (`getaddrinfo(host, port, family='x')`) are still reported as
+  violations where the size forbids the destination.
 
 ### Connection Interception
 

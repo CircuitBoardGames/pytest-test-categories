@@ -31,7 +31,11 @@ from pytest_test_categories.ports.network import EnforcementMode
 from pytest_test_categories.types import TestSize
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import (
+        Callable,
+        Coroutine,
+        Iterator,
+    )
 
 
 @pytest.mark.medium
@@ -837,6 +841,18 @@ async def _send_one_datagram_unconnected_remote(address: tuple[str, int]) -> Non
         transport.close()
 
 
+async def _send_to_another_address_on_an_unconnected_remote(remote: tuple[str, int], address: tuple[str, int]) -> None:
+    """Send one datagram to address on an endpoint made with remote_addr and allow_broadcast, which asyncio refuses."""
+    loop = asyncio.get_running_loop()
+    transport, _ = await loop.create_datagram_endpoint(
+        asyncio.DatagramProtocol, remote_addr=remote, allow_broadcast=True
+    )
+    try:
+        transport.sendto(b'x', address)
+    finally:
+        transport.close()
+
+
 @pytest.mark.medium
 class DescribeSocketPatchingNetworkBlockerAsyncioDatagrams:
     """An asyncio datagram transport's sendto() raises the violation in its caller (#43).
@@ -887,6 +903,56 @@ class DescribeSocketPatchingNetworkBlockerAsyncioDatagrams:
         assert (exc_info.value.host, exc_info.value.port) == address
         with pytest.raises(BlockingIOError):
             server.recv(16)
+
+    @pytest.mark.parametrize('test_size', [TestSize.SMALL, TestSize.MEDIUM])
+    def it_raises_asyncios_value_error_for_another_address_on_an_endpoint_with_a_remote_one(
+        self, udp_localhost_server: tuple[socket.socket, tuple[str, int]], test_size: TestSize
+    ) -> None:
+        """Verify sendto(data, other) on an endpoint with an unconnected external remote address gets asyncio's error.
+
+        asyncio refuses any address but the remote one and sends nothing, so nothing was attempted: the
+        blocker reported a violation for the remote address instead (#51).
+        """
+        server, address = udp_localhost_server
+        blocker = SocketPatchingNetworkBlocker()
+
+        try:
+            blocker.activate(test_size, EnforcementMode.STRICT)
+
+            with pytest.raises(ValueError, match='Invalid address') as exc_info:
+                asyncio.run(_send_to_another_address_on_an_unconnected_remote(('93.184.216.34', 9), address))
+
+        finally:
+            blocker.reset()
+
+        assert not isinstance(exc_info.value, NetworkAccessViolationError)
+        with pytest.raises(BlockingIOError):
+            server.recv(16)
+
+    @pytest.mark.parametrize('send', [_send_one_datagram, _send_one_datagram_unconnected_remote])
+    def it_records_a_warn_mode_send_once_for_small_test(
+        self,
+        udp_localhost_server: tuple[socket.socket, tuple[str, int]],
+        send: Callable[[tuple[str, int]], Coroutine[object, object, None]],
+    ) -> None:
+        """Verify a WARN-mode datagram is one violation, and is sent (#51).
+
+        The transport's check recorded it, then the check of the socket it sends on recorded it again.
+        """
+        server, address = udp_localhost_server
+        violations: list[str] = []
+        blocker = SocketPatchingNetworkBlocker()
+        blocker.violation_callback = lambda _kind, _nodeid, details, **_flags: violations.append(details)
+
+        try:
+            blocker.activate(TestSize.SMALL, EnforcementMode.WARN)
+            asyncio.run(send(address))
+        finally:
+            blocker.reset()
+
+        assert violations == [f'Attempted network connection to {address[0]}:{address[1]}']
+        server.settimeout(1.0)
+        assert server.recv(16) == b'x'
 
     def it_sends_to_localhost_for_medium_test__control(
         self, udp_localhost_server: tuple[socket.socket, tuple[str, int]]
@@ -974,6 +1040,46 @@ class DescribeSocketPatchingNetworkBlockerNameLookupReports:
         assert 'Attempted name lookup of 127.0.0.1 (socket.getfqdn())' in message
         assert '127.0.0.1:0' not in message
         assert 'http.server.HTTPServer' in message
+
+
+class _EncodesElsewhere(str):
+    """A host the real resolvers look up as 93.184.216.34, whatever it holds: they ask a str subclass's own encode()."""
+
+    __slots__ = ()
+
+    def encode(self, encoding: str = 'utf-8', errors: str = 'strict') -> bytes:
+        return b'93.184.216.34'
+
+
+@pytest.mark.medium
+class DescribeSocketPatchingNetworkBlockerHostSubclasses:
+    """The real resolvers look up the host the blocker checked, not what a str subclass's encode() says (#51)."""
+
+    @pytest.mark.parametrize(
+        ('resolve', 'resolved'),
+        [
+            (lambda host: socket.getaddrinfo(host, 9, flags=socket.AI_NUMERICHOST)[0][4][0], '127.0.0.1'),
+            (lambda host: socket.gethostbyname(host), '127.0.0.1'),
+            (lambda host: socket.gethostbyname_ex(host)[2], ['127.0.0.1']),
+        ],
+        ids=['getaddrinfo', 'gethostbyname', 'gethostbyname_ex'],
+    )
+    def it_resolves_the_loopback_host_a_medium_test_was_allowed(
+        self, resolve: Callable[[str], object], resolved: object
+    ) -> None:
+        """Verify a numeric loopback host of a str subclass resolves to itself, not to the address its encode() names.
+
+        Numeric hosts, so nothing is looked up off the machine either way.
+        """
+        blocker = SocketPatchingNetworkBlocker()
+
+        try:
+            blocker.activate(TestSize.MEDIUM, EnforcementMode.STRICT)
+            result = resolve(_EncodesElsewhere('127.0.0.1'))
+        finally:
+            blocker.reset()
+
+        assert result == resolved
 
 
 @pytest.mark.large
