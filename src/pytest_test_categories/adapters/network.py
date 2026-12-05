@@ -263,6 +263,11 @@ _WRAPPER_ORIGINAL = '_pytest_test_categories_original'
 _RESOLVING = threading.local()
 _SENDING = threading.local()
 
+# Guards every activation's held datagrams: sockets send from any thread, and past the bound each hold
+# lets the oldest go. Module level for the same reason: a lock cannot be copied or pickled either.
+# Re-entrant: letting a held object go can run its finalizer, which may send.
+_HELD = threading.RLock()
+
 # What a resolver wrapper hands on in place of the host when the real resolver refuses the call before
 # it looks anything up: the call is passed to it unchecked.
 _REFUSED = object()
@@ -351,13 +356,13 @@ class _Activation:
         another would grow the list for as long as the test runs. Past that the oldest is let go.
         """
         key = (id(sock), id(address), id(data))
-        self.pending.setdefault(key, []).append(
-            (sock, address, data, _frozen_address(checked), _frozen_data(data)),
-        )
-        self.held_count += 1
-        if self.held_count > _MAX_HELD_DATAGRAMS:
-            oldest = next(iter(self.pending))
-            self._forget(oldest)
+        entry = (sock, address, data, _frozen_address(checked), _frozen_data(data))
+        with _HELD:
+            self.pending.setdefault(key, []).append(entry)
+            self.held_count += 1
+            if self.held_count > _MAX_HELD_DATAGRAMS:
+                oldest = next(iter(self.pending))
+                self._forget(oldest)
 
     def take_held(self, sock: object, address: object, data: object, checked: object) -> bool:
         """Forget a datagram of data held through sock to address (the very objects); True when it is unchanged.
@@ -368,13 +373,14 @@ class _Activation:
         compared, and the held data object once it holds other bytes.
         """
         key = (id(sock), id(address), id(data))
-        if key not in self.pending:
-            return False
-        _sock, _address, _data, held_as, held_data = self._forget(key)
+        with _HELD:
+            if key not in self.pending:
+                return False
+            _sock, _address, _data, held_as, held_data = self._forget(key)
         return held_as is not None and held_as == _frozen_address(checked) and held_data == _frozen_data(data)
 
     def _forget(self, key: tuple[int, int, int]) -> tuple[object, object, object, object, object]:
-        """Remove and return the oldest datagram held under key."""
+        """Remove and return the oldest datagram held under key. The caller holds _HELD."""
         held = self.pending[key]
         entry = held.pop(0)
         if not held:
@@ -384,8 +390,9 @@ class _Activation:
 
     def release_held(self) -> None:
         """Forget every held datagram: the activation is over."""
-        self.pending.clear()
-        self.held_count = 0
+        with _HELD:
+            self.pending = {}
+            self.held_count = 0
 
 
 def _frozen_address(address: object) -> object:

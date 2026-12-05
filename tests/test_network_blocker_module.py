@@ -17,6 +17,7 @@ import copy
 import pickle
 import socket
 import ssl
+import sys
 import threading
 from asyncio import (
     proactor_events,
@@ -3026,7 +3027,13 @@ class DescribeSocketPatchingNetworkBlockerLeftByTheFixFor57:
         real_resolver.assert_not_called()
 
     @pytest.mark.parametrize('test_size', [TestSize.SMALL, TestSize.MEDIUM])
-    @pytest.mark.parametrize('host_name', NUMERIC_HOSTS_INET_PTON_DOES_NOT_READ)
+    @pytest.mark.parametrize(
+        'host_name',
+        [
+            pytest.param(name, marks=requires_ipv6) if family == socket.AF_INET6 else name
+            for name, (family, _host, _error) in NUMERIC_HOSTS_INET_PTON_DOES_NOT_READ.items()
+        ],
+    )
     @pytest.mark.parametrize('call_name', CALLS_WITH_DESTINATION)
     def it_raises_the_real_error_for_a_numeric_host_inet_pton_does_not_read(
         self, test_size: TestSize, host_name: str, call_name: str
@@ -3301,6 +3308,53 @@ class DescribeSocketPatchingNetworkBlockerLeftByTheFixFor57:
 
         assert held == 256
         assert len(violations) == 1000
+
+
+@pytest.mark.medium
+class DescribeSocketPatchingNetworkBlockerHeldDatagramsAcrossThreads:
+    """The datagrams a full socket buffer kept back are held under a lock (#58).
+
+    Medium: the test starts threads, which the thread monitor reports in small tests.
+    """
+
+    def it_holds_datagrams_sent_from_several_threads_at_once(self) -> None:
+        """Verify refused datagrams from four threads, past the bound of 256, raise nothing but BlockingIOError.
+
+        No lock guarded the holds: past the bound each hold lets the oldest go, and two threads doing
+        that at once raised IndexError or KeyError out of sendto() and left more than 256 held.
+        """
+        violations: list[str] = []
+        escaped: list[Exception] = []
+        address = ('127.0.0.1', 5000)
+
+        def send_refused(count: int) -> None:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            for number in range(count):
+                try:
+                    sock.sendto(b'datagram %d' % number, address)
+                except BlockingIOError:
+                    continue
+                except Exception as error:  # noqa: BLE001
+                    escaped.append(error)
+
+        switch_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            with _warn_blocker_over(_AlwaysFullRecordingSocket, violations) as blocker:
+                send_refused(300)
+                threads = [threading.Thread(target=send_refused, args=(500,)) for _ in range(4)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+                activation = object.__getattribute__(blocker, '_activation')
+                held = sum(len(datagrams) for datagrams in activation.pending.values())
+                held_count = activation.held_count
+        finally:
+            sys.setswitchinterval(switch_interval)
+
+        assert escaped == []
+        assert (held, held_count) == (256, 256)
 
 
 @pytest.mark.small
