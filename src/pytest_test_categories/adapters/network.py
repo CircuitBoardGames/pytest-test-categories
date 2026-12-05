@@ -303,13 +303,14 @@ def _mark_wrapper(wrapper: Any, activation: _Activation, original: object) -> No
 def _exact(value: object) -> object:
     """Return a str, bytes or bytearray as an object of exactly that type with the same contents.
 
-    Anything else, and a value of exactly one of those types, is returned unchanged. A subclass's own
+    Anything else, and a value that is exactly a str or bytes, is returned unchanged. A subclass's own
     methods are not asked: the real socket and resolvers read what a host holds, not its str(),
     lower(), strip() or bytes(). Except that they hand a str subclass to the idna codec, which looks
     it up as what the object's own encode() returns; so the exact value checked is also the one the
-    wrappers hand to the real call.
+    wrappers hand to the real call. A bytearray is always copied: it can change between the check and
+    the call. The type is compared by identity: a metaclass can make a subclass equal to str.
     """
-    if type(value) in _IP_HOST_TYPES:
+    if type(value) is str or type(value) is bytes:
         return value
     if isinstance(value, str):
         return str.__str__(value)

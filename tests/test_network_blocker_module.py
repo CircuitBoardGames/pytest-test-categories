@@ -576,6 +576,8 @@ class DescribeSocketPatchingNetworkBlockerAfterDeactivation:
 
         The sendto() test above held only sendto()'s guard: connect() checking whatever the activation's state
         passed every network test.
+
+        PASSES ON BASE: the base's methods already stopped checking; no test held any guard but sendto()'s.
         """
         with _blocker_over_recording_socket(TestSize.SMALL):
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -639,6 +641,8 @@ class DescribeSocketPatchingNetworkBlockerAfterDeactivation:
 
         A blocker deactivated under another patch (a test's mock) leaves its wrapper under that patch, and
         undoing the patch puts the dead wrapper back. The next activation must not build on it.
+
+        PASSES ON BASE: the base already wrapped what a released wrapper wrapped; no test held it.
         """
         before = _patch_point_values()
         socket_class = socket.socket
@@ -740,6 +744,27 @@ class _BytesSaysLoopback(bytes):
         return b'127.0.0.1'
 
 
+class _EqualsAnyType(type):
+    """A metaclass whose classes compare equal to any type, str and bytes included."""
+
+    def __eq__(cls, other: object) -> bool:
+        return True
+
+    __hash__ = type.__hash__
+
+
+class _SaysLocalhostAndEqualsStr(_SaysLocalhost, metaclass=_EqualsAnyType):
+    """A lying str host whose type also answers == str, so a check by equality takes it for an exact str."""
+
+    __slots__ = ()
+
+
+class _BytesSaysLoopbackAndEqualsBytes(_BytesSaysLoopback, metaclass=_EqualsAnyType):
+    """A lying bytes host whose type also answers == bytes."""
+
+    __slots__ = ()
+
+
 class _EncodesElsewhere(str):
     """A host the real socket and resolvers would look up as 93.184.216.34, whatever it holds.
 
@@ -759,6 +784,8 @@ HOSTS_CLAIMING_LOCAL = {
     'str_says_loopback': _SaysLoopback(EXTERNAL_HOST),
     'str_says_localhost': _SaysLocalhost(EXTERNAL_HOST),
     'bytes_says_loopback': _BytesSaysLoopback(EXTERNAL_HOST.encode()),
+    'str_whose_type_equals_str': _SaysLocalhostAndEqualsStr(EXTERNAL_HOST),
+    'bytes_whose_type_equals_bytes': _BytesSaysLoopbackAndEqualsBytes(EXTERNAL_HOST.encode()),
 }
 
 
@@ -1611,6 +1638,21 @@ class DescribeSocketPatchingNetworkBlockerSendDestinations:
 
         assert (exc_info.value.host, exc_info.value.port) == ('93.184.216.34', 53)
         assert sock.sent == []
+
+    def it_hands_on_a_copy_of_a_bytearray_host(self) -> None:
+        """Verify the real socket gets a copy of a bytearray host, so what was checked is what is sent to (#51).
+
+        A bytearray can be changed by another thread between the check and the real call.
+        """
+        host = bytearray(b'127.0.0.1')
+
+        with _blocker_over_recording_socket(TestSize.MEDIUM):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.sendto(b'x', (host, 9))
+
+        ((_, (_, address)),) = sock.sent
+        assert address == (bytearray(b'127.0.0.1'), 9)
+        assert address[0] is not host  # type: ignore[index]
 
     def it_keeps_the_rest_of_an_address_it_rebuilds(self) -> None:
         """Verify a rebuilt IPv6 address keeps the flowinfo and scope it holds, whatever its slices say (#51).

@@ -199,11 +199,12 @@ before the first one activated.
 - A WARN-mode datagram an asyncio transport could not send at once (its socket's buffer was full) is
   sent later from the event loop, where its socket's own check records it a second time.
 - The remote address an asyncio datagram endpoint was made with is handed to the socket as given. When
-  that socket was made before the blocker activated (`create_datagram_endpoint(sock=...)`), a host of a
+  that socket was made before the blocker activated, a host of a
   `str` subclass in it is checked as what it holds but looked up as what its `encode()` returns.
 - Real-error parity covers the errors above only. An address of another family (`AF_PACKET`,
   `AF_NETLINK`, ...) that the real socket would reject, an `AF_UNIX` path too long for the platform
-  (`OSError`), an IPv6 `flowinfo` out of range (`OverflowError`), and resolver arguments of the
+  (`OSError`), an IPv6 `flowinfo` or `scope_id` out of range (`OverflowError`), a resolver number too large for a C
+  int (`getaddrinfo(host, port, flags=2**40)`, a `getnameinfo()` port of `2**40`), and resolver arguments of the
   wrong type other than the host (`getaddrinfo(host, port, family='x')`) are still reported as
   violations where the size forbids the destination.
 
