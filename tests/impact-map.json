@@ -1,7 +1,7 @@
 {
  "generated": {
-  "sha": "ff7aff8fb4ac808864d5ae15fbe2746d7340d18c",
-  "time": "2026-11-29T04:39:51Z"
+  "sha": "72a55683e2e05176b6938e251d2e3e3ba93454e4",
+  "time": "2026-12-06T04:51:51Z"
  },
  "tests": {
   "tests/bdd/step_defs/test_enforcement_steps.py": [
@@ -28,11 +28,6 @@
    "tests/benchmarks/bench_execution.py"
   ],
   "tests/benchmarks/bench_reporting.py": [
-   "__init__.py",
-   "tests",
-   "tests/__init__.py",
-   "tests/benchmarks",
-   "tests/benchmarks/__init__.py",
    "tests/benchmarks/bench_reporting.py"
   ],
   "tests/integration/it_adapter_integration.py": [
@@ -54,17 +49,17 @@
   ],
   "tests/integration/it_filesystem_blocker_integration.py": [
    "./",
-   "src/",
-   "tests/integration/it_filesystem_blocker_integration.py"
-  ],
-  "tests/integration/it_filesystem_blocking_hooks.py": [
-   "./",
    "__init__.py",
    "src/",
    "tests",
    "tests/__init__.py",
    "tests/integration",
    "tests/integration/__init__.py",
+   "tests/integration/it_filesystem_blocker_integration.py"
+  ],
+  "tests/integration/it_filesystem_blocking_hooks.py": [
+   "./",
+   "src/",
    "tests/integration/it_filesystem_blocking_hooks.py",
    "tests/plugins"
   ],
@@ -140,12 +135,20 @@
    "tests/plugins",
    "tests/test_categorization_feature.py"
   ],
-  "tests/test_counting_service_module.py": [
+  "tests/test_ci_python_versions_feature.py": [
    "./",
+   ".forgejo/workflows/test.yml",
+   "pyproject.toml",
    "src/",
+   "tests/test_ci_python_versions_feature.py"
+  ],
+  "tests/test_counting_service_module.py": [
    "tests/test_counting_service_module.py"
   ],
   "tests/test_database_blocker_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_database_blocker_module.py"
   ],
   "tests/test_database_coverage_feature.py": [
