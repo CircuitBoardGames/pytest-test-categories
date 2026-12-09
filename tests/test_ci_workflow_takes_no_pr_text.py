@@ -51,7 +51,7 @@ class DescribeCiWorkflowTakesNoPrText:
         pasted = [expr.strip() for run in runs for expr in EXPRESSION.findall(run)]
 
         assert len(runs) > 5
-        assert [expr for expr in pasted if not expr.startswith('matrix.')] == []
+        assert [expr for expr in pasted if expr != 'matrix.python'] == []
 
     def it_never_globs_the_targets_split(self) -> None:
         (step,) = [step for step in _steps() if step.get('name') == 'pytest']
