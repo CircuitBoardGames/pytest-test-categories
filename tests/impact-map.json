@@ -1,7 +1,7 @@
 {
  "generated": {
-  "sha": "72a55683e2e05176b6938e251d2e3e3ba93454e4",
-  "time": "2026-12-06T04:51:51Z"
+  "sha": "c990d8b784423222cee4b3f70f3de88b180b7bb9",
+  "time": "2026-12-13T04:31:09Z"
  },
  "tests": {
   "tests/bdd/step_defs/test_enforcement_steps.py": [
@@ -141,6 +141,10 @@
    "pyproject.toml",
    "src/",
    "tests/test_ci_python_versions_feature.py"
+  ],
+  "tests/test_ci_workflow_takes_no_pr_text.py": [
+   ".forgejo/workflows/test.yml",
+   "tests/test_ci_workflow_takes_no_pr_text.py"
   ],
   "tests/test_counting_service_module.py": [
    "tests/test_counting_service_module.py"
