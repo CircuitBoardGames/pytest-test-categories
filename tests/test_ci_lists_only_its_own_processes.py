@@ -17,6 +17,7 @@ import yaml
 ROOT = next(p for p in Path(__file__).resolve().parents if (p / ".forgejo" / "workflows").is_dir())
 WORKFLOWS = sorted((ROOT / ".forgejo" / "workflows").glob("*.yml"))
 OWN = '-u "$(id -u)"'
+pytestmark = pytest.mark.medium  # it runs `ps`
 
 
 def ps_calls(text):
