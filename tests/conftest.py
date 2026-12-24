@@ -7,6 +7,8 @@ import shutil
 import sys
 from pathlib import Path
 
+# icontract imports this for its first violation: about a second in CI, on the clock of the small test that came first.
+import asttokens.mark_tokens  # noqa: F401
 import pytest
 
 pytest_plugins = [
