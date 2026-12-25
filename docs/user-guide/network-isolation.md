@@ -249,12 +249,13 @@ before the first one activated.
 - A datagram held back by a full buffer is recognised by its socket, its very address object and its
   very data object. One that is never sent stays held until the blocker is deactivated: one whose
   `sendto()` raised `BlockingIOError` and whose caller gave up on it, or one still in the buffer of a
-  transport that was closed. One later send of that same data object through that socket to that
+  transport that was closed. A later send of that same data object through that socket to that
   same address object is then not checked, nor recorded in WARN mode, while the address names the host and
   port that were checked and the data holds the same bytes: nothing tells it from the datagram sent again.
+  If that send is refused too, it is held in turn, and hides the next one, until one is accepted.
   Once the address names another (a bytearray host changed in
   place), or cannot be compared, it is checked as a new send. Data with no buffer (`sendmsg()`'s list of
-  buffers) is recognised by its identity alone. At most 256 datagrams are held at once: past that the
+  buffers), or whose own `__buffer__()` raises, is recognised by its identity alone. At most 256 datagrams are held at once: past that the
   oldest is let go, and if it is ever sent it is checked, and in WARN mode recorded, a second time.
 - The data of a send is not checked before its destination is. Data the real `sendto()` refuses (a released
   `memoryview`: `ValueError`; an `int`: `TypeError`) to a destination the size forbids is a violation in
