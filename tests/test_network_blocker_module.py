@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING
 import pytest
 from icontract import ViolationError
 
+from pytest_test_categories.adapters import network as network_adapter
 from pytest_test_categories.adapters.fake_network import FakeNetworkBlocker
 from pytest_test_categories.adapters.network import SocketPatchingNetworkBlocker
 from pytest_test_categories.exceptions import NetworkAccessViolationError
@@ -3313,6 +3314,97 @@ class DescribeSocketPatchingNetworkBlockerLeftByTheFixFor57:
         assert len(violations) == 1000
 
 
+class _BufferThatRaises:
+    """Data whose __buffer__() raises an error no buffer is expected to raise (Python 3.12 and later ask it)."""
+
+    def __buffer__(self, flags: int) -> memoryview:
+        raise RuntimeError
+
+
+class _LockThatCountsHeld:
+    """Stands in for the lock over the held datagrams: notes how many an activation holds each time it is let go."""
+
+    def __init__(self) -> None:
+        self.activation: network_adapter._Activation | None = None
+        self.held: list[int] = []
+
+    def __enter__(self) -> None:
+        """Take nothing: the test has one thread."""
+
+    def __exit__(self, *_error: object) -> None:
+        assert self.activation is not None
+        self.held.append(sum(len(datagrams) for datagrams in self.activation.pending.values()))
+
+    def held_since_last_asked(self) -> list[int]:
+        """Return the counts noted since the last call."""
+        held, self.held = self.held, []
+        return held
+
+
+@pytest.mark.small
+class DescribeSocketPatchingNetworkBlockerLeftByTheFixFor58:
+    """What the fix for #58 left (#60): an error of the data's own, and lock paths and an order no test held."""
+
+    def it_raises_the_sends_own_error_when_reading_the_data_raises_another(self) -> None:
+        """Verify a refused datagram whose __buffer__() raises gets BlockingIOError, and is recorded once.
+
+        On Python 3.11 nothing asks __buffer__(), so there it passes without the fix too.
+        """
+        violations: list[str] = []
+        address = ('127.0.0.1', 53)
+        data = _BufferThatRaises()
+
+        with _warn_blocker_over(_AlwaysFullRecordingSocket, violations):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            for _attempt in range(2):
+                with pytest.raises(BlockingIOError):
+                    sock.sendto(data, address)  # type: ignore[call-overload]
+
+        assert violations == ['Attempted network connection to 127.0.0.1:53']
+
+    def it_changes_the_held_datagrams_under_the_lock_only(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Verify holding one, letting the oldest go, sending one again and deactivating each finish inside the lock.
+
+        PASSES ON BASE: the base locked all four; no test held any but the first. It fails with take_held() or
+        release_held() run without the lock, or with the oldest let go after hold() released it.
+        """
+        lock = _LockThatCountsHeld()
+        monkeypatch.setattr(network_adapter, '_HELD', lock)
+        addresses = [('127.0.0.1', port) for port in range(1000, 1257)]
+
+        with _warn_blocker_over(_AlwaysFullRecordingSocket, []) as blocker:
+            lock.activation = object.__getattribute__(blocker, '_activation')
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            for address in addresses:
+                with pytest.raises(BlockingIOError):
+                    sock.sendto(b'x', address)
+            past_the_bound = max(lock.held_since_last_asked())
+            with pytest.raises(BlockingIOError):
+                sock.sendto(b'x', addresses[-1])
+            sent_again = lock.held_since_last_asked()
+        deactivated = lock.held_since_last_asked()
+
+        assert past_the_bound == 256
+        assert sent_again == [255, 256]
+        assert deactivated == [0]
+
+    def it_takes_the_oldest_of_the_datagrams_held_under_one_key(self) -> None:
+        """Verify one data object held twice, refilled in between, is taken in the order it was held.
+
+        PASSES ON BASE: the base took the oldest; no test held it. It fails with _forget() taking the newest.
+        Asked of the activation: a transport copies a bytearray, so no send of one holds it twice.
+        """
+        activation = network_adapter._Activation()
+        sock, address, data = object(), ('127.0.0.1', 53), bytearray(b'first')
+        activation.hold(sock, address, data, address)
+        data[:] = b'second'
+        activation.hold(sock, address, data, address)
+
+        data[:] = b'first'
+
+        assert activation.take_held(sock, address, data, address)
+
+
 @pytest.mark.medium
 class DescribeSocketPatchingNetworkBlockerHeldDatagramsAcrossThreads:
     """The datagrams a full socket buffer kept back are held under a lock (#58).
@@ -3389,6 +3481,29 @@ class DescribeSocketPatchingNetworkBlockerHeldDatagramsAcrossThreads:
                 send_refused(b'datagram %d' % number)
 
         assert still_sending == [False]
+
+    def it_lets_a_thread_that_has_the_lock_send(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Verify a send made by the thread that has the lock returns: the collector can run a finalizer there.
+
+        PASSES ON BASE: the base's lock was re-entrant; no test held it. It fails with a plain Lock.
+        """
+        # A lock of the adapter's kind, for this thread only: were it a plain Lock, the thread would keep it.
+        lock = type(network_adapter._HELD)()
+
+        def send_with_the_lock() -> None:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            with lock, suppress(BlockingIOError):
+                sock.sendto(b'sent by a finalizer', ('127.0.0.1', 5000))
+
+        with _warn_blocker_over(_AlwaysFullRecordingSocket, []):
+            with monkeypatch.context() as patched:
+                patched.setattr(network_adapter, '_HELD', lock)
+                sender = threading.Thread(target=send_with_the_lock, daemon=True)
+                sender.start()
+                sender.join(timeout=5)
+            still_sending = sender.is_alive()
+
+        assert not still_sending
 
 
 @pytest.mark.small

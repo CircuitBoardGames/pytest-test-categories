@@ -247,13 +247,28 @@ before the first one activated.
   `OverflowError`; it is left checked so that no version hands such a lookup on unchecked) are still
   reported as violations where the size forbids the destination.
 - A datagram held back by a full buffer is recognised by its socket, its very address object and its
-  very data object. A transport closed with a datagram still in its buffer leaves that datagram held
-  until the blocker is deactivated: a later send of that same data object through that socket to that
-  same address object is not checked a second time while the address names the host and port that were
-  checked and the data holds the same bytes. Once the address names another (a bytearray host changed in
+  very data object. One that is never sent stays held until the blocker is deactivated: one whose
+  `sendto()` raised `BlockingIOError` and whose caller gave up on it, or one still in the buffer of a
+  transport that was closed. One later send of that same data object through that socket to that
+  same address object is then not checked, nor recorded in WARN mode, while the address names the host and
+  port that were checked and the data holds the same bytes: nothing tells it from the datagram sent again.
+  Once the address names another (a bytearray host changed in
   place), or cannot be compared, it is checked as a new send. Data with no buffer (`sendmsg()`'s list of
   buffers) is recognised by its identity alone. At most 256 datagrams are held at once: past that the
   oldest is let go, and if it is ever sent it is checked, and in WARN mode recorded, a second time.
+- The data of a send is not checked before its destination is. Data the real `sendto()` refuses (a released
+  `memoryview`: `ValueError`; an `int`: `TypeError`) to a destination the size forbids is a violation in
+  STRICT mode, and in WARN mode is recorded before that error follows. So a held datagram whose
+  `memoryview` was released is recorded a second time when it is sent again. Left so because
+  the call is a mistake either way, and in WARN mode its real error still reaches the caller.
+- Held datagrams are kept under a lock, which keeps threads apart but not two sends of one thread: a signal
+  handler, or a finalizer the garbage collector runs, that sends a datagram a full buffer refuses while its
+  thread is noting another can raise `KeyError` or `IndexError` out of `sendto()` and leave more than 256
+  held. Left so because it takes such a handler, a full buffer and that very moment, and a lock that kept the
+  handler out would hang the thread instead.
+- Activating and deactivating blockers from several threads at once is not supported: it can raise
+  `RecursionError` and leave the socket module patched. The names patched are the whole process's, and the plugin
+  activates one blocker at a time, on the thread that runs the test.
 - A numeric address of the other family, which glibc refuses without a lookup (musl too, by its source;
   not run), is passed to the real socket unchecked when its port or flowinfo is out of range. Another C
   library could look it up first (not run: CI runs on Linux with glibc).

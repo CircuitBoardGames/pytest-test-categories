@@ -414,13 +414,14 @@ def _frozen_address(address: object) -> object:
 def _frozen_data(data: object) -> object:
     """Return the bytes a datagram's data holds now, or None for data with no buffer (sendmsg's list of buffers).
 
-    Data with no buffer is told apart by its identity alone.
+    Data with no buffer is told apart by its identity alone. So is data whose own __buffer__() raises, whatever
+    it raises: the caller is to get what its send raised, not that.
     """
     if type(data) is bytes:
         return data
     try:
         return memoryview(data).tobytes()  # type: ignore[arg-type]
-    except (TypeError, ValueError, BufferError):
+    except Exception:  # noqa: BLE001
         return None
 
 

@@ -100,6 +100,14 @@ skipped test says `SKIP`, whether a skip mark, a `pytest.skip()` in a fixture or
 it; a test whose setup or teardown raised says `ERROR` (a test whose call failed stays `FAIL`); a failed
 one says `FAIL`. The JSON report's `status` is `passed`, `failed`, `skipped` or `error` the same way.
 
+An `xfail` test is shown by the outcome pytest itself gives it, which has no status of its own here: one that
+fails as expected, in its setup or its call, says `SKIP`, and one that passes says `Pass` (`FAIL` with
+`strict=True`). A teardown that raises under the mark is expected too, and leaves the status as it was.
+
+Two more cases keep the status the test already had. A `pytest.skip()` in a teardown leaves `Pass` for a test whose
+call passed, because the test did run. When a plugin reruns a failed test and the rerun's setup raises, the
+test stays `FAIL`, not `ERROR`: it is red either way.
+
 ## Timing Violation Reports
 
 When tests exceed their time limits, detailed violation information is provided:
