@@ -1,9 +1,17 @@
 {
  "generated": {
-  "sha": "602a0fcd21ea7a4657bacf2c61e71cd6ebd82016",
-  "time": "2026-12-20T04:57:59Z"
+  "sha": "e5eb9e96bae700f1b0d88181bb9dfba29145c017",
+  "time": "2026-12-27T04:39:13Z"
  },
  "tests": {
+  "tests/_fixtures/test_item.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
+   "tests/_fixtures",
+   "tests/_fixtures/__init__.py",
+   "tests/_fixtures/test_item.py"
+  ],
   "tests/bdd/step_defs/test_enforcement_steps.py": [
    "./",
    "__init__.py",
@@ -12,8 +20,15 @@
    "tests/__init__.py",
    "tests/bdd",
    "tests/bdd/__init__.py",
+   "tests/bdd/features/enforcement/configuration.feature",
+   "tests/bdd/features/enforcement/filesystem_enforcement.feature",
+   "tests/bdd/features/enforcement/network_enforcement.feature",
+   "tests/bdd/features/enforcement/sleep_enforcement.feature",
+   "tests/bdd/features/enforcement/subprocess_enforcement.feature",
+   "tests/bdd/features/enforcement/threading_enforcement.feature",
    "tests/bdd/step_defs",
    "tests/bdd/step_defs/__init__.py",
+   "tests/bdd/step_defs/test_enforcement_steps.py",
    "tests/plugins"
   ],
   "tests/benchmarks/bench_collection.py": [
@@ -25,9 +40,19 @@
    "tests/benchmarks/bench_collection.py"
   ],
   "tests/benchmarks/bench_execution.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
+   "tests/benchmarks",
+   "tests/benchmarks/__init__.py",
    "tests/benchmarks/bench_execution.py"
   ],
   "tests/benchmarks/bench_reporting.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
+   "tests/benchmarks",
+   "tests/benchmarks/__init__.py",
    "tests/benchmarks/bench_reporting.py"
   ],
   "tests/integration/it_adapter_integration.py": [
@@ -43,14 +68,17 @@
   ],
   "tests/integration/it_end_to_end.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
+   "tests/integration",
+   "tests/integration/__init__.py",
    "tests/integration/it_end_to_end.py",
    "tests/plugins"
   ],
   "tests/integration/it_filesystem_blocker_integration.py": [
-   "./",
    "__init__.py",
-   "src/",
    "tests",
    "tests/__init__.py",
    "tests/integration",
@@ -59,40 +87,75 @@
   ],
   "tests/integration/it_filesystem_blocking_hooks.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
+   "tests/integration",
+   "tests/integration/__init__.py",
    "tests/integration/it_filesystem_blocking_hooks.py",
    "tests/plugins"
   ],
   "tests/integration/it_hermeticity_summary.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
+   "tests/integration",
+   "tests/integration/__init__.py",
    "tests/integration/it_hermeticity_summary.py",
    "tests/plugins"
   ],
   "tests/integration/it_network_blocker_integration.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
+   "tests/integration",
+   "tests/integration/__init__.py",
    "tests/integration/it_network_blocker_integration.py"
   ],
   "tests/integration/it_network_blocking_hooks.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
+   "tests/integration",
+   "tests/integration/__init__.py",
    "tests/integration/it_network_blocking_hooks.py",
    "tests/plugins"
   ],
   "tests/integration/it_plugin_integration.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
+   "tests/integration",
+   "tests/integration/__init__.py",
    "tests/integration/it_plugin_integration.py",
    "tests/plugins"
   ],
   "tests/integration/it_process_blocking_hooks.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
+   "tests/integration",
+   "tests/integration/__init__.py",
    "tests/integration/it_process_blocking_hooks.py",
    "tests/plugins"
   ],
   "tests/integration/it_pyfakefs_compatibility.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
+   "tests/integration",
+   "tests/integration/__init__.py",
    "tests/integration/it_pyfakefs_compatibility.py",
    "tests/plugins"
   ],
@@ -107,46 +170,85 @@
   ],
   "tests/integration/it_suggestion_mode.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
+   "tests/integration",
+   "tests/integration/__init__.py",
    "tests/integration/it_suggestion_mode.py",
    "tests/plugins"
   ],
   "tests/integration/it_thread_monitoring_hooks.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
+   "tests/integration",
+   "tests/integration/__init__.py",
    "tests/integration/it_thread_monitoring_hooks.py",
    "tests/plugins"
   ],
   "tests/integration/it_xdist_compatibility.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
+   "tests/integration",
+   "tests/integration/__init__.py",
    "tests/integration/it_xdist_compatibility.py"
   ],
   "tests/it_wall_timer_integration.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/it_wall_timer_integration.py"
   ],
   "tests/test_base_classes_feature.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_base_classes_feature.py"
   ],
   "tests/test_categorization_feature.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_categorization_feature.py"
   ],
+  "tests/test_ci_lists_only_its_own_processes.py": [
+   ".forgejo/workflows",
+   ".forgejo/workflows/",
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
+   "tests/test_ci_lists_only_its_own_processes.py"
+  ],
   "tests/test_ci_python_versions_feature.py": [
-   "./",
    ".forgejo/workflows/test.yml",
+   "__init__.py",
    "pyproject.toml",
-   "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/test_ci_python_versions_feature.py"
   ],
   "tests/test_ci_workflow_takes_no_pr_text.py": [
    ".forgejo/workflows/test.yml",
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_ci_workflow_takes_no_pr_text.py"
   ],
   "tests/test_counting_service_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_counting_service_module.py"
   ],
   "tests/test_database_blocker_module.py": [
@@ -157,234 +259,374 @@
   ],
   "tests/test_database_coverage_feature.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_database_coverage_feature.py"
   ],
   "tests/test_distribution_analysis_feature.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_distribution_analysis_feature.py"
   ],
   "tests/test_distribution_config_module.py": [
-   "./",
-   "src/",
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_distribution_config_module.py"
   ],
   "tests/test_distribution_edge_cases_feature.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_distribution_edge_cases_feature.py"
   ],
   "tests/test_distribution_enforcement_feature.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_distribution_enforcement_feature.py"
   ],
   "tests/test_distribution_enforcement_module.py": [
-   "./",
-   "src/",
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_distribution_enforcement_module.py"
   ],
   "tests/test_distribution_stats_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_distribution_stats_module.py"
   ],
   "tests/test_distribution_target_options_module.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_distribution_target_options_module.py"
   ],
   "tests/test_distribution_validation_service_module.py": [
-   "./",
-   "src/",
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_distribution_validation_service_module.py"
   ],
   "tests/test_enum_properties_feature.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_enum_properties_feature.py"
   ],
   "tests/test_error_messages_feature.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_error_messages_feature.py"
   ],
   "tests/test_external_systems_feature.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_external_systems_feature.py"
   ],
   "tests/test_external_systems_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_external_systems_module.py"
   ],
   "tests/test_fake_timer.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_fake_timer.py"
   ],
   "tests/test_filesystem_blocker_module.py": [
+   "__init__.py",
    "source",
+   "tests",
+   "tests/__init__.py",
    "tests/test_filesystem_blocker_module.py"
   ],
   "tests/test_formatting_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_formatting_module.py"
   ],
   "tests/test_hermeticity_summary_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_hermeticity_summary_module.py"
   ],
   "tests/test_infratructure.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_infratructure.py"
   ],
   "tests/test_json_report_feature.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_json_report_feature.py"
   ],
   "tests/test_json_report_module.py": [
-   "./",
-   "src/",
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_json_report_module.py"
   ],
   "tests/test_marker_inheritance_conflicts_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_marker_inheritance_conflicts_module.py"
   ],
   "tests/test_network_blocker_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_network_blocker_module.py"
   ],
   "tests/test_network_restriction_feature.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_network_restriction_feature.py"
   ],
   "tests/test_output_writer_port_module.py": [
-   "./",
-   "src/",
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_output_writer_port_module.py"
   ],
   "tests/test_package_level_imports.py": [
+   "__init__.py",
    "pyproject.toml",
-   "src/pytest_test_categories/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_package_level_imports.py"
   ],
   "tests/test_performance_baseline_feature.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_performance_baseline_feature.py"
   ],
   "tests/test_performance_baseline_module.py": [
-   "./",
-   "src/",
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_performance_baseline_module.py"
   ],
   "tests/test_plugin_edge_cases_feature.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_plugin_edge_cases_feature.py"
   ],
   "tests/test_plugin_module.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_plugin_module.py"
   ],
   "tests/test_process_blocker_module.py": [
-   "./",
-   "src/",
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_process_blocker_module.py"
   ],
   "tests/test_report_edge_cases_feature.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_report_edge_cases_feature.py"
   ],
   "tests/test_report_generation_feature.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_report_generation_feature.py"
   ],
   "tests/test_reporting_feature.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_reporting_feature.py"
   ],
   "tests/test_reporting_module.py": [
-   "./",
-   "src/",
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_reporting_module.py"
   ],
   "tests/test_sleep_blocker_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_sleep_blocker_module.py"
   ],
   "tests/test_suggestion_collector_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_suggestion_collector_module.py"
   ],
   "tests/test_suggestion_summary_service_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_suggestion_summary_service_module.py"
   ],
   "tests/test_test_discovery_service_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_test_discovery_service_module.py"
   ],
   "tests/test_test_item_port_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_test_item_port_module.py"
   ],
   "tests/test_test_reporting_service_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_test_reporting_service_module.py"
   ],
   "tests/test_thread_monitor_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_thread_monitor_module.py"
   ],
   "tests/test_timer_state_machine_feature.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_timer_state_machine_feature.py"
   ],
   "tests/test_timer_violation_feature.py": [
    "./",
+   "__init__.py",
    "src/",
+   "tests",
+   "tests/__init__.py",
    "tests/plugins",
    "tests/test_timer_violation_feature.py"
   ],
   "tests/test_timers_module.py": [
-   "./",
-   "src/",
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_timers_module.py"
   ],
   "tests/test_timing_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_timing_module.py"
   ],
   "tests/test_timing_validation_service_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_timing_validation_service_module.py"
   ],
   "tests/test_types_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_types_module.py"
   ],
   "tests/test_version_metadata_resolution.py": [
+   "__init__.py",
    "pyproject.toml",
    "pytest_test_categories-1.2.1.dist-info",
    "site-packages",
+   "tests",
+   "tests/__init__.py",
    "tests/test_version_metadata_resolution.py"
   ],
   "tests/test_violation_tracking_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_violation_tracking_module.py"
   ],
   "tests/test_warning_system_port_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_warning_system_port_module.py"
   ],
   "tests/test_workflow_action_inputs.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_workflow_action_inputs.py"
   ],
   "tests/test_workflow_url_reachability.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_workflow_url_reachability.py"
   ],
   "tests/test_xdist_compat_module.py": [
+   "__init__.py",
+   "tests",
+   "tests/__init__.py",
    "tests/test_xdist_compat_module.py"
   ]
  }
